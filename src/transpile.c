@@ -623,7 +623,7 @@ static bool is_shell_statement_line(const char *s, size_t len, const local_vars_
         char ch = s[id_end];
         /* Hyphenated/slashed command name without space: `apt-get update`, `pkg-config --libs`, `bin/tool` */
         if (ch == '/') {
-            /* `bin/tool` vs `a/b` Python division! Use C scope lookup per idea.md rule 3! */
+            /* `bin/tool` vs `a/b` Python division: disambiguate via MicroPython C scope lookup */
             return !in_user_py_scope;
         }
         if (ch == '-' && id_end + 1 < len && (isalnum((unsigned char)s[id_end + 1]) || s[id_end + 1] == '-')) {
