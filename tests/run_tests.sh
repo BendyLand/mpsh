@@ -1,0 +1,371 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+MPSH="$ROOT_DIR/mpsh"
+
+if [[ ! -x "$MPSH" ]]; then
+    echo "ERROR: $MPSH binary not found or not executable" >&2
+    exit 1
+fi
+
+PASS=0
+FAIL=0
+
+assert_eq() {
+    local name="$1"
+    local actual="$2"
+    local expected="$3"
+    if [[ "$actual" == "$expected" ]]; then
+        echo "  [PASS] $name"
+        PASS=$((PASS + 1))
+    else
+        echo "  [FAIL] $name"
+        echo "         expected: $(printf '%q' "$expected")"
+        echo "         actual:   $(printf '%q' "$actual")"
+        FAIL=$((FAIL + 1))
+    fi
+}
+
+assert_contains() {
+    local name="$1"
+    local actual="$2"
+    local needle="$3"
+    if [[ "$actual" == *"$needle"* ]]; then
+        echo "  [PASS] $name"
+        PASS=$((PASS + 1))
+    else
+        echo "  [FAIL] $name"
+        echo "         expected substring: $(printf '%q' "$needle")"
+        echo "         actual:             $(printf '%q' "$actual")"
+        FAIL=$((FAIL + 1))
+    fi
+}
+
+TMP_WORK="$(mktemp -d)"
+trap 'rm -rf "$TMP_WORK"' EXIT
+
+echo "=== 1. Architecture & Fast-Path Classification ==="
+assert_contains "pure shell bypasses Python compiler" \
+    "$("$MPSH" --dump-transpile "git status -s | head -n 5")" \
+    "[PURE_SHELL]"
+
+assert_contains "cd builtin takes pure shell fast-path" \
+    "$("$MPSH" --dump-transpile "cd ..")" \
+    "[PURE_SHELL]"
+
+assert_eq "pure python passes straight through" \
+    "$("$MPSH" --dump-transpile "a = list(range(1, 5))")" \
+    "a = list(range(1, 5))"
+
+echo "=== 2. C Scope Lookup Disambiguation (ls -l vs ls = 10; ls - 5) ==="
+OUT="$("$MPSH" --no-rc <<'EOF'
+# Before defining ls in Python, ls runs as a shell command
+r1 = $(ls -d /tmp)
+print("CMD:", r1)
+# Once ls is defined as a Python variable, ls - 3 evaluates as Python math!
+ls = 10
+l = 3
+print("MATH:", ls - l)
+EOF
+)"
+assert_eq "ls command vs ls Python variable math" "$OUT" $'CMD: /tmp\nMATH: 7'
+
+OUT="$("$MPSH" --no-rc -c 'id $(whoami)')"
+assert_contains "Python builtin name id with subproc arg dispatches to /usr/bin/id" "$OUT" "uid="
+
+echo "=== 3. Subprocess Operators: \$(), !(), ![], \$[], @\$() ==="
+OUT="$("$MPSH" --no-rc <<'EOF'
+# $(cmd) single line vs multiline & decorators
+s1 = $(echo hello)
+assert s1 == "hello", f"got {s1!r}"
+s2 = $(printf "line1\nline2\n")
+assert s2 == "line1\nline2\n", f"got {s2!r}"
+lines = $(@lines printf "a\nb\nc\n")
+assert lines == ["a", "b", "c"], f"got {lines!r}"
+j = $(@json echo '{"answer": 42, "ok": true}')
+assert j["answer"] == 42 and j["ok"] is True
+assert $(echo @(b'bytes!')) == "bytes!"
+
+# !(cmd) CommandPipeline casting, non-blocking, iteration, stderr
+p_ok = !(echo 1)
+p_fail = !(nonexistent_cmd_xyz_123)
+assert bool(p_ok) is True
+assert bool(p_fail) is False
+assert int(p_ok) == 0
+assert p_ok == 0
+assert !(printf "exact") == "exact"
+assert str(p_ok) == "1"
+assert p_ok.raw_out == b"1\n"
+
+p_err = !(sh -c "echo out_msg; echo err_msg >&2; exit 3")
+assert p_err.out == "out_msg"
+assert p_err.err == "err_msg\n"
+assert p_err.rtn == 3
+
+it_lines = [ln.strip() for ln in !(printf "first\nsecond\n")]
+assert it_lines == ["first", "second"], f"got {it_lines!r}"
+
+# ![cmd] with walrus & $XONSH_CAPTURE_ALWAYS
+$XONSH_CAPTURE_ALWAYS = True
+if r := ![echo streamed_and_captured]:
+    assert r.returncode == 0
+    assert r.out == "streamed_and_captured"
+$XONSH_CAPTURE_ALWAYS = False
+
+# $[cmd] returns None
+ret = $[true]
+assert ret is None
+
+# @$(cmd) quote-aware token injection
+inj = $(showcmd @$(printf 'one "two words" three\n'))
+assert inj == "['one', 'two words', 'three']", f"got {inj!r}"
+print("SUBPROC_OK")
+EOF
+)"
+assert_eq "all 5 subprocess operators pass" "$OUT" $'streamed_and_captured\nSUBPROC_OK'
+
+echo "=== 4. Environment (@.env, \$VAR, \${expr}, swap, DELETE_VAR, PATH list) ==="
+OUT="$("$MPSH" --no-rc -DCLI_FLAG=from_cli <<'EOF'
+assert $CLI_FLAG == "from_cli"
+$USER = "snail"
+k = "USER"
+assert k in ${...}
+assert k in @.env
+assert ${"U" + "SER"} == "snail"
+
+# Walrus on env var
+val = ($WAKKA := 42)
+assert val == 42 and $WAKKA == 42
+
+# Typed env vars & list splicing in subprocess
+$MY_LIST = ["x", "y"]
+$MY_NUM = 99
+assert $(showcmd $MY_NUM $MY_LIST) == "['99', 'x', 'y']"
+
+# $PATH as list
+assert isinstance($PATH, list)
+orig_len = len($PATH)
+$PATH.append("/custom/test/bin")
+assert len($PATH) == orig_len + 1
+assert "/custom/test/bin" in $(sh -c 'echo "$PATH"')
+
+# @.env.swap & @.env.DELETE_VAR
+$TEMP_KEEP = "original"
+$TO_MASK = "secret"
+with @.env.swap(TEMP_KEEP="swapped", TO_MASK=@.env.DELETE_VAR):
+    assert $TEMP_KEEP == "swapped"
+    assert "TO_MASK" not in @.env
+    assert $(sh -c 'echo "${TEMP_KEEP}:${TO_MASK:-unset}"') == "swapped:unset"
+assert $TEMP_KEEP == "original"
+assert $TO_MASK == "secret"
+
+# Inline per-command env override & DELETE_VAR
+inline_out = $($FOO='bar' $TO_MASK=@.env.DELETE_VAR sh -c 'echo "$FOO:${TO_MASK:-gone}"')
+assert inline_out == "bar:gone", f"got {inline_out!r}"
+assert $TO_MASK == "secret"
+
+# Callable / dynamic __str__ object in env
+class CounterEnv:
+    def __init__(self):
+        self.n = 0
+    def __str__(self):
+        self.n += 1
+        return f"cnt_{self.n}"
+
+$DYN = CounterEnv()
+v1 = $(echo $DYN)
+v2 = $(echo $DYN)
+assert v1 == "cnt_1" and v2 != v1 and v2.startswith("cnt_")
+
+del $WAKKA
+assert "WAKKA" not in @.env
+print("ENV_OK")
+EOF
+)"
+assert_eq "environment features pass" "$OUT" "ENV_OK"
+
+echo "=== 5. Hybrid Blocks, Splicing, Outer-Product, F-Strings, @.imp ==="
+OUT="$("$MPSH" --no-rc -DTMP_WORK="$TMP_WORK" <<'EOF'
+cd $TMP_WORK
+mkdir -p parts
+for n in range(3):
+    printf "item_%d" @(n) > @(f"parts/part_{n}.txt")
+
+files = sorted(@.imp.os.listdir("parts"))
+assert files == ["part_0.txt", "part_1.txt", "part_2.txt"], f"got {files!r}"
+assert $(cat parts/part_2.txt) == "item_2"
+
+# Generator, tuple, None, and outer-product splicing
+assert $(showcmd @(i*i for i in range(4))) == "['0', '1', '4', '9']"
+assert $(showcmd @("a", 7) @(None) end) == "['a', '7', 'end']"
+assert $(showcmd a@([1, 2])b) == "['a1b', 'a2b']"
+
+# F-strings with Xonsh expressions
+$GREET_WHO = "mpsh"
+msg = f"hello {$GREET_WHO} from {$(echo subproc)}"
+assert msg == "hello mpsh from subproc", f"got {msg!r}"
+
+# Raw @!(expr) source macro and subprocess ! bang raw rest
+assert $(echo @!(2 + 2)) == "2 + 2"
+assert $(showcmd echo!x + y) == "['echo', 'x + y']"
+print("HYBRID_OK")
+EOF
+)"
+assert_eq "hybrid blocks, splicing, outer-product, and f-strings pass" "$OUT" "HYBRID_OK"
+
+echo "=== 6. Globbing (g, r, m, f, custom), XonshList, and PosixPath ==="
+OUT="$("$MPSH" --no-rc -DTMP_WORK="$TMP_WORK" <<'EOF'
+cd $TMP_WORK
+mkdir -p globtest/sub1 globtest/sub2
+touch globtest/a globtest/aa globtest/aaa globtest/aba globtest/abba globtest/abcba
+touch globtest/.hidden globtest/sub1/one.py globtest/sub2/two.py
+
+cd globtest
+# Regex backtick glob
+rx = `a(a+|b+)a`
+assert rx == ["aaa", "aba", "abba"], f"got {rx!r}"
+
+# Normal & recursive glob + $DOTGLOB
+assert ".hidden" not in g`*`
+$DOTGLOB = True
+assert ".hidden" in g`*`
+$DOTGLOB = False
+
+py_files = g`**/*.py`.files().sorted()
+assert py_files == ["sub1/one.py", "sub2/two.py"], f"got {py_files!r}"
+
+# Match glob with capture groups + XonshList.select().unique().sorted()
+pairs = m`(sub[0-9])/(.*\.py)`
+assert pairs == [("sub1", "one.py"), ("sub2", "two.py")], f"got {pairs!r}"
+assert pairs.select(0).unique().sorted() == ["sub1", "sub2"]
+assert pairs.select(1).sorted() == ["one.py", "two.py"]
+
+# Formatted glob & custom @func`pat` search
+pat = "ab"
+assert gf`{pat}*` == ["aba", "abba", "abcba"]
+def upsearch(p):
+    return [p.upper()]
+assert @upsearch`hello` == ["HELLO"]
+
+# PosixPath p'...' and pf'...'
+base = p"sub1"
+fp = base / "one.py"
+assert fp.exists() and fp.is_file() and not fp.is_dir()
+assert fp.name == "one.py" and fp.stem == "one" and fp.suffix == ".py"
+assert str(fp.parent) == "sub1"
+print("GLOB_OK")
+EOF
+)"
+assert_eq "globbing, XonshList, and PosixPath pass" "$OUT" "GLOB_OK"
+
+echo "=== 7. Pipelines, Redirections, Logical Chains, Subshells, Aliases, Dirstack ==="
+OUT="$("$MPSH" --no-rc -DTMP_WORK="$TMP_WORK" <<'EOF'
+cd $TMP_WORK
+mkdir -p dir_a dir_b/nested
+
+# Pipelines & Xonsh redirections (o>, e>, e>o, a>, <)
+printf "alpha\nbeta\ngamma\n" | grep -E "alpha|gamma" > filtered.txt
+assert $(cat < filtered.txt) == "alpha\ngamma\n"
+
+sh -c "echo out_line; echo err_line >&2" e> only_err.txt o> only_out.txt
+assert $(cat only_out.txt) == "out_line"
+assert $(cat only_err.txt) == "err_line"
+
+# Pipe stderr via e>p
+piped_err = $(sh -c "echo err_piped >&2" e>p | tr 'a-z' 'A-Z')
+assert piped_err == "ERR_PIPED", f"got {piped_err!r}"
+
+# Logical && and || chains + @.lastcmd.rtn
+false && echo should_not_run > bad.txt
+assert not p"bad.txt".exists()
+false || echo fallback_ran > ok.txt
+assert $(cat ok.txt) == "fallback_ran"
+
+sh -c "exit 7"
+assert @.lastcmd.rtn == 7
+
+# Subshell isolation (cd inside (...) does not mutate parent PWD)
+orig_pwd = $PWD
+sub_pwd = $((cd dir_a; pwd))
+assert $PWD == orig_pwd
+assert sub_pwd.endswith("/dir_a")
+
+# Dirstack: cd, $CDPATH, pushd, popd
+$CDPATH = [$TMP_WORK + "/dir_b"]
+cd nested
+assert $PWD.endswith("/dir_b/nested")
+cd $TMP_WORK
+pushd dir_a
+assert $PWD.endswith("/dir_a")
+popd > /dev/null
+assert $PWD == $TMP_WORK
+
+# Recursive string/list aliases & Python callable aliases + pipeline lambda!
+aliases["say"] = "echo prefix"
+aliases["loudsay"] = ["say", "LOUD"]
+assert $(loudsay hi) == "prefix LOUD hi"
+
+@aliases.register
+def _upper_filter(args, stdin=None):
+    tag = args[0] if args else "TAG"
+    return f"{tag}:{(stdin or '').strip().upper()}\n"
+
+assert $(echo "hello alias" | upper_filter MSG) == "MSG:HELLO ALIAS"
+assert $(echo hello | @(lambda a, s=None: f"{s.strip()}-{a[0]}!") world) == "hello-world!"
+
+# $RAISE_SUBPROC_ERROR
+$RAISE_SUBPROC_ERROR = True
+caught = False
+try:
+    sh -c "exit 5"
+except RuntimeError:
+    caught = True
+assert caught is True
+$RAISE_SUBPROC_ERROR = False
+print("SHELL_OK")
+EOF
+)"
+assert_eq "pipelines, redirections, subshells, dirstack, and aliases pass" "$OUT" "SHELL_OK"
+
+echo "=== 8. Script Execution (.xsh), \$ARGS, Non-Blocking !(), \$UPDATE_OS_ENVIRON, Help ? ==="
+cat > "$TMP_WORK/demo.xsh" <<'EOF'
+#!/usr/bin/env mpsh
+import os, time
+
+# Positional script arguments ($ARGS, $ARG0, $ARG1)
+assert $ARG1 == "alpha" and $ARG2 == "beta", f"ARGS={$ARGS!r}"
+
+# Non-blocking !(cmd): launch background sleep and verify immediate return
+t0 = time.time()
+worker = !(sleep 0.25)
+elapsed_launch = time.time() - t0
+assert elapsed_launch < 0.20, f"!(cmd) blocked for {elapsed_launch}s"
+assert worker.rtn == 0
+
+# $UPDATE_OS_ENVIRON syncs @.env -> os.getenv()
+$UPDATE_OS_ENVIRON = True
+$SYNCED_KEY = "hello_os"
+assert os.getenv("SYNCED_KEY") == "hello_os"
+
+# Logical && / || on ![...] expressions in Python mode
+$XONSH_CAPTURE_ALWAYS = True
+r_and = ![true] && ![echo and_branch]
+assert r_and.out == "and_branch"
+r_or = ![false] || ![echo or_branch]
+assert r_or.out == "or_branch"
+
+# Help introspection ($VAR? and expr?)
+$SYNCED_KEY?
+print("SCRIPT_OK")
+EOF
+
+SCRIPT_OUT="$("$MPSH" --no-rc "$TMP_WORK/demo.xsh" alpha beta)"
+assert_contains ".xsh script with shebang, \$ARGS, non-blocking !(), and ? help passes" "$SCRIPT_OUT" "SCRIPT_OK"
+assert_contains "help introspection prints variable metadata" "$SCRIPT_OUT" "Name:        \$SYNCED_KEY"
+
+echo ""
+echo "========================================="
+echo "Test Summary: $PASS passed, $FAIL failed"
+echo "========================================="
+[[ $FAIL -eq 0 ]]
