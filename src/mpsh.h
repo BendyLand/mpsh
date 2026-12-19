@@ -191,4 +191,22 @@ bool mpsh_needs_more_input(const char *src);
 int mpsh_eval_chunk(const char *src, bool is_interactive, int *out_forced_exit);
 char *mpsh_format_prompt(void);
 
+/* Hybrid Tab Completion Engine (complete.c) */
+typedef struct {
+    char *replacement;          /* Text to replace line[replace_start .. cursor_pos) */
+    char *display;              /* Short label to show in multi-column completion grid */
+    bool is_dir;                /* Highlight as directory in grid */
+    char append_char;           /* Trailing char on unique match (' ' or '\0') */
+} mpsh_comp_item_t;
+
+typedef struct {
+    size_t replace_start;       /* Offset into current line where replacement begins */
+    mpsh_comp_item_t *items;
+    size_t count;
+    size_t cap;
+} mpsh_completions_t;
+
+void mpsh_complete_line(const char *line, size_t cursor_pos, bool is_continuation, mpsh_completions_t *out);
+void mpsh_completions_free(mpsh_completions_t *c);
+
 #endif /* MPSH_H */

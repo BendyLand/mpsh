@@ -563,6 +563,112 @@ PYEOF
 )"
 assert_eq "30 rapid interactive TTY foreground spawns have zero SIGTTOU stops" "$PTY_OUT" "PTY_NO_SIGTTOU_OK"
 
+echo "=== 11. Interactive Tab Completion (Commands, Aliases, Files/Dirs, cd, \$ENV, @.attr, LCP) ==="
+TAB_OUT="$(MPSH_BIN="$MPSH" TMP_WORK="$TMP_WORK" python3 - <<'PYEOF'
+import fcntl, os, pty, select, subprocess, termios, time
+
+mpsh_bin = os.environ["MPSH_BIN"]
+tmp = os.environ["TMP_WORK"]
+comp_dir = os.path.join(tmp, "tab_arena")
+os.makedirs(os.path.join(comp_dir, "only_subdir"), exist_ok=True)
+open(os.path.join(comp_dir, "only_file.txt"), "w").write("hello_tab\n")
+open(os.path.join(comp_dir, "space file.txt"), "w").write("spaced\n")
+open(os.path.join(comp_dir, "multi_alpha.log"), "w").write("a\n")
+open(os.path.join(comp_dir, "multi_beta.log"), "w").write("b\n")
+
+master, slave = pty.openpty()
+
+def child_setup():
+    os.setsid()
+    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+
+p = subprocess.Popen(
+    [mpsh_bin, "--no-rc"],
+    stdin=slave, stdout=slave, stderr=slave,
+    preexec_fn=child_setup, close_fds=True
+)
+os.close(slave)
+
+def drain_until(marker, timeout=4.0):
+    buf = b""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        r, _, _ = select.select([master], [], [], 0.03)
+        if r:
+            try:
+                chunk = os.read(master, 4096)
+                if not chunk:
+                    break
+                buf += chunk
+                if marker in buf:
+                    return buf.decode("utf-8", "replace")
+            except OSError:
+                break
+    return buf.decode("utf-8", "replace")
+
+drain_until(b"@\x1b[0m ")
+
+def run_cmd(s):
+    os.write(master, (s + "\r").encode())
+    return drain_until(b"@\x1b[0m ")
+
+run_cmd(f"cd {comp_dir}")
+run_cmd("aliases['uniq_hello_al'] = 'echo ALIAS_TAB_WIN'")
+run_cmd("$UNIQ_TAB_VAR = 'ENV_TAB_WIN'")
+
+# 1. Alias command completion: `uniq_hel<Tab>` -> `uniq_hello_al `
+os.write(master, b"uniq_hel\t\r")
+out = drain_until(b"@\x1b[0m ")
+assert "ALIAS_TAB_WIN" in out, f"alias tab failed: {out!r}"
+
+# 2. File completion after space + filename with spaces auto-quoting: `cat sp<Tab>` -> `cat "space file.txt" `
+os.write(master, b"cat sp\t\r")
+out = drain_until(b"@\x1b[0m ")
+assert "spaced" in out, f"spaced file tab failed: {out!r}"
+
+# 3. `cd` completes directories ONLY (`only_<Tab>` must pick `only_subdir/`, ignoring `only_file.txt`!)
+os.write(master, b"cd only_\t\r")
+out = drain_until(b"@\x1b[0m ")
+out_pwd = run_cmd("pwd")
+assert "only_subdir" in out_pwd, f"cd dir-only tab failed: {out_pwd!r}"
+run_cmd("cd ..")
+
+# 4. $ENV and ${ENV} completion
+os.write(master, b"echo $UNIQ_TAB_\t\r")
+out = drain_until(b"@\x1b[0m ")
+assert "ENV_TAB_WIN" in out, f"$ENV tab failed: {out!r}"
+
+os.write(master, b"echo ${UNIQ_TAB_\t\r")
+out = drain_until(b"@\x1b[0m ")
+assert "ENV_TAB_WIN" in out, f"${{ENV}} tab failed: {out!r}"
+
+# 4b. Python `import` module completion (`import js<Tab>` -> `import json `)
+run_cmd("import js\t")
+out = run_cmd("print(json.dumps({'tab': 1}))")
+assert '{"tab": 1}' in out, f"import tab failed: {out!r}"
+
+# 5. Python / @.env dotted attribute completion (`@.env.DEL<Tab>` -> `@.env.DELETE_VAR`)
+os.write(master, b"print(@.env.DEL\t)\r")
+out = drain_until(b"@\x1b[0m ")
+assert "<DELETE_VAR>" in out, f"@.env.DEL tab failed: {out!r}"
+
+# 6. Longest Common Prefix + multi-column grid (`cat mul<Tab>` fills `multi_` and shows candidates, then `a<Tab>` completes `multi_alpha.log`)
+os.write(master, b"cat mul\t")
+grid = drain_until(b"multi_beta.log")
+assert "multi_alpha.log" in grid and "multi_beta.log" in grid, f"grid failed: {grid!r}"
+drain_until(b"cat multi_")
+os.write(master, b"a\t\r")
+out = drain_until(b"@\x1b[0m ")
+assert "\r\na\r\n" in out, f"LCP follow-up tab failed: {out!r}"
+
+os.write(master, b"exit\r")
+p.wait(timeout=3)
+os.close(master)
+print("TAB_COMPLETE_ALL_OK")
+PYEOF
+)"
+assert_eq "tab completion works for aliases, commands, files, spaces, cd dirs, \$ENV, @.attr, and LCP grid" "$TAB_OUT" "TAB_COMPLETE_ALL_OK"
+
 echo ""
 echo "========================================="
 echo "Test Summary: $PASS passed, $FAIL failed"

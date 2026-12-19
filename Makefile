@@ -67,7 +67,6 @@ LDFLAGS += $(LDFLAGS_MOD) $(LDFLAGS_ARCH) -lm -lpthread $(LDFLAGS_EXTRA)
 ifeq ($(MICROPY_USE_READLINE),1)
 INC += -I$(TOP)/shared/readline
 CFLAGS += -DMICROPY_USE_READLINE=1
-SHARED_SRC_C_EXTRA += readline/readline.c
 endif
 ifeq ($(MICROPY_PY_TERMIOS),1)
 CFLAGS += -DMICROPY_PY_TERMIOS=1
@@ -93,7 +92,9 @@ MPSH_SRC_C = \
 	src/xonsh_rt.c \
 	src/jobs.c \
 	src/transpile.c \
-	src/source_bash.c
+	src/source_bash.c \
+	src/complete.c \
+	src/readline_mpsh.c
 
 UNIX_PORT_SRC_C = $(addprefix ports/unix/,\
 	gccollect.c \
