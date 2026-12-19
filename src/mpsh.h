@@ -173,6 +173,9 @@ void mpsh_shell_split(const char *s, size_t len, char ***out_tokens, size_t *out
 
 /* Dirstack & Shell Builtins */
 int mpsh_builtin_run(char **argv, size_t argc, int in_fd, int out_fd, int err_fd, bool in_child);
+int mpsh_source_bash_cmd(char **argv, size_t argc, int out_fd, int err_fd);
+void mpsh_notify_chdir(const char *new_pwd);
+void mpsh_set_zoxide_enabled(bool enabled);
 
 /* Hybrid Pre-Lexer & Transpiler (transpile.c) */
 typedef enum {

@@ -34,3 +34,17 @@ make test
 ./mpsh --dump-transpile 'git status -s | head -n 5'
 ./mpsh --dump-transpile 'files = $(@lines ls src); echo @(files[:2])'
 ```
+
+## Bash Compatibility (`source-bash`)
+
+Add `source-bash ~/.bashrc` (or just `source-bash`) to `~/.mpshrc` to import your Bash aliases, custom functions, and environment exports:
+
+```xonsh
+# ~/.mpshrc
+source-bash ~/.bashrc
+```
+
+- **Simple aliases** (`alias ll='ls -la'`) become native `mpsh` list aliases (`execve` directly, zero Bash overhead).
+- **Complex aliases & Bash functions** (using `[[ ... ]]`, `${1:-default}`, `local`, pipes, or helper functions) are wrapped as callables that sync post-call `PWD` (so `mkcd` works!) and `export` changes back into `mpsh`.
+- **`mtime` caching (`~/.cache/mpsh/`):** Automatically tracks `mtime` and file size of `~/.bashrc` and transitive sourced files (such as `~/.bash_aliases`). Warm startups load from cache in **< 0.3 ms** without spawning `bash`; editing any watched file automatically refreshes the cache (`source-bash --reload` forces a refresh).
+

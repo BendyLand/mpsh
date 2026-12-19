@@ -364,6 +364,205 @@ SCRIPT_OUT="$("$MPSH" --no-rc "$TMP_WORK/demo.xsh" alpha beta)"
 assert_contains ".xsh script with shebang, \$ARGS, non-blocking !(), and ? help passes" "$SCRIPT_OUT" "SCRIPT_OK"
 assert_contains "help introspection prints variable metadata" "$SCRIPT_OUT" "Name:        \$SYNCED_KEY"
 
+echo "=== 9. source-bash (Aliases, Functions, mkcd PWD Sync, Transitive mtime Cache) ==="
+export XDG_CACHE_HOME="$TMP_WORK/xdg_cache"
+mkdir -p "$XDG_CACHE_HOME"
+
+cat > "$TMP_WORK/sub_aliases.sh" <<'EOF'
+alias greet='echo hello_from_alias'
+alias shout_pipe='tr a-z A-Z | sed '\''s/$/!/g'\'''
+EOF
+
+cat > "$TMP_WORK/mock_bashrc" <<EOF
+# Standard Ubuntu/Debian non-interactive guard — must pass in source-bash!
+case \$- in
+    *i*) ;;
+      *) return;;
+esac
+
+# Count how many times bash actually executes this file (to prove mtime cache hits!)
+echo x >> "$TMP_WORK/bash_exec_count"
+
+export BASHRC_EDITOR="nvim"
+export PATH="/opt/bashrc_prepend/bin:\$PATH:/opt/bashrc_append/bin"
+
+. "$TMP_WORK/sub_aliases.sh"
+
+_priv_tag() {
+    printf "[%s]" "\${1:-TAG}"
+}
+
+fancy_fn() {
+    local prefix
+    prefix="\$(_priv_tag "\$1")"
+    if [[ -n "\$2" ]]; then
+        echo "\${prefix} \${2^^}"
+    else
+        echo "\${prefix} default"
+    fi
+}
+
+pipe_wrap() {
+    local line
+    read -r line
+    echo "wrapped:\$line:\$1"
+}
+
+mkcd() {
+    mkdir -p "\$1" && cd "\$1"
+}
+
+activate_proj() {
+    export PROJ_MODE="\$1"
+}
+EOF
+
+# 1st run: cold cache -> executes bash once
+SB_OUT1="$("$MPSH" --no-rc -DTMP_WORK="$TMP_WORK" <<'EOF'
+source-bash "$TMP_WORK/mock_bashrc"
+assert $BASHRC_EDITOR == "nvim"
+assert $PATH[0] == "/opt/bashrc_prepend/bin", f"PATH[0]={$PATH[0]!r}"
+assert "/opt/bashrc_append/bin" in $PATH
+assert "_priv_tag" not in aliases
+
+# Simple alias + complex piped alias with single-quote escape
+assert $(greet world) == "hello_from_alias world"
+assert $(echo "quiet" | shout_pipe) == "QUIET!"
+
+# Bash function using [[ ]], ${var^^}, local, and private _priv_tag helper
+assert $(fancy_fn dev hello) == "[dev] HELLO"
+assert $(fancy_fn ops) == "[ops] default"
+
+# Piped stdin into Bash function
+assert $(echo "payload" | pipe_wrap end) == "wrapped:payload:end"
+
+# mkcd Bash function syncs working directory back to mpsh!
+cd $TMP_WORK
+mkcd "$TMP_WORK/created_by_mkcd"
+assert $PWD == $TMP_WORK + "/created_by_mkcd", f"PWD={$PWD!r}"
+
+# Export inside Bash function syncs back to mpsh @.env!
+activate_proj turbo
+assert $PROJ_MODE == "turbo"
+print("SB_RUN1_OK")
+EOF
+)"
+assert_eq "source-bash cold run imports aliases, functions, env, and syncs mkcd/exports" "$SB_OUT1" "SB_RUN1_OK"
+assert_eq "cold run executed bash exactly once" "$(wc -l < "$TMP_WORK/bash_exec_count" | tr -d ' ')" "1"
+
+# 2nd run in a brand-new mpsh process: warm mtime cache -> 0 bash executions!
+SB_OUT2="$("$MPSH" --no-rc -DTMP_WORK="$TMP_WORK" <<'EOF'
+source-bash "$TMP_WORK/mock_bashrc"
+assert $BASHRC_EDITOR == "nvim"
+assert $PATH[0] == "/opt/bashrc_prepend/bin"
+assert $(greet cached) == "hello_from_alias cached"
+assert $(fancy_fn hit ok) == "[hit] OK"
+print("SB_CACHE_HIT_OK")
+EOF
+)"
+assert_eq "source-bash warm cache hit restores full environment/aliases/functions" "$SB_OUT2" "SB_CACHE_HIT_OK"
+assert_eq "warm cache hit did NOT spawn bash" "$(wc -l < "$TMP_WORK/bash_exec_count" | tr -d ' ')" "1"
+
+# Modify transitive sourced file (sub_aliases.sh) -> auto-invalidates cache!
+cat >> "$TMP_WORK/sub_aliases.sh" <<'EOF'
+alias newly_added='echo fresh_from_reload'
+EOF
+
+SB_OUT3="$("$MPSH" --no-rc -DTMP_WORK="$TMP_WORK" <<'EOF'
+source-bash "$TMP_WORK/mock_bashrc"
+assert $(newly_added) == "fresh_from_reload"
+print("SB_INVALIDATE_OK")
+EOF
+)"
+assert_eq "editing transitive sourced file auto-invalidates cache" "$SB_OUT3" "SB_INVALIDATE_OK"
+assert_eq "cache invalidation re-ran bash once" "$(wc -l < "$TMP_WORK/bash_exec_count" | tr -d ' ')" "2"
+
+# Regression test: two distinct bash files must produce distinct 64-bit hex cache files (never collide)
+cat > "$TMP_WORK/second_rc" <<'EOF'
+alias only_in_second='echo from_second'
+EOF
+SB_OUT4="$("$MPSH" --no-rc -DTMP_WORK="$TMP_WORK" <<'EOF'
+source-bash "$TMP_WORK/second_rc"
+assert $(only_in_second) == "from_second"
+assert "greet" not in aliases
+print("SB_DISTINCT_OK")
+EOF
+)"
+assert_eq "distinct sourced files get distinct cache entries without collision" "$SB_OUT4" "SB_DISTINCT_OK"
+
+if command -v zoxide >/dev/null 2>&1; then
+    mkdir -p "$TMP_WORK/zo_data" "$TMP_WORK/zoxide_target_alpha"
+    cat > "$TMP_WORK/zoxide_rc" <<'EOF'
+eval "$(zoxide init bash)"
+EOF
+    ZO_OUT="$(_ZO_DATA_DIR="$TMP_WORK/zo_data" "$MPSH" --no-rc -DTMP_WORK="$TMP_WORK" 2>&1 <<'EOF'
+source-bash "$TMP_WORK/zoxide_rc"
+cd "$TMP_WORK/zoxide_target_alpha"
+cd /tmp
+z zoxide_target_alpha
+assert $PWD.endswith("/zoxide_target_alpha"), f"z failed: PWD={$PWD!r}"
+print("ZOXIDE_OK")
+EOF
+)"
+    assert_eq "zoxide z jump and chdir hook work without _ZO_DOCTOR warning" "$ZO_OUT" "ZOXIDE_OK"
+fi
+
+echo "=== 10. Interactive Controlling PTY Foreground Job Race Stress Test (SIGTTOU) ==="
+PTY_OUT="$(MPSH_BIN="$MPSH" python3 - <<'PYEOF'
+import fcntl, os, pty, select, subprocess, termios, time
+
+mpsh_bin = os.environ["MPSH_BIN"]
+master, slave = pty.openpty()
+
+def child_setup():
+    os.setsid()
+    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+
+p = subprocess.Popen(
+    [mpsh_bin, "--no-rc"],
+    stdin=slave, stdout=slave, stderr=slave,
+    preexec_fn=child_setup, close_fds=True
+)
+os.close(slave)
+
+def drain_until(marker, timeout=5.0):
+    buf = b""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        r, _, _ = select.select([master], [], [], 0.05)
+        if r:
+            try:
+                chunk = os.read(master, 4096)
+                if not chunk:
+                    break
+                buf += chunk
+                if marker in buf:
+                    return buf.decode("utf-8", "replace")
+            except OSError:
+                break
+    return buf.decode("utf-8", "replace")
+
+# Wait for initial prompt (contains ANSI colored `@\x1b[0m `)
+drain_until(b"@\x1b[0m ")
+
+# Launch 30 rapid interactive foreground commands that touch the TTY (stty size)
+for i in range(30):
+    os.write(master, f"sh -c 'stty size >/dev/null && echo RUN_{i}_OK'\r".encode())
+    got = drain_until(f"RUN_{i}_OK".encode(), timeout=3.0)
+    if "Stopped" in got or f"RUN_{i}_OK" not in got:
+        print(f"STOP_RACE_AT_{i}:{got!r}")
+        os.write(master, b"exit\r")
+        raise SystemExit(1)
+    drain_until(b"@\x1b[0m ", timeout=2.0)
+
+os.write(master, b"exit\r")
+p.wait(timeout=3)
+os.close(master)
+print("PTY_NO_SIGTTOU_OK")
+PYEOF
+)"
+assert_eq "30 rapid interactive TTY foreground spawns have zero SIGTTOU stops" "$PTY_OUT" "PTY_NO_SIGTTOU_OK"
+
 echo ""
 echo "========================================="
 echo "Test Summary: $PASS passed, $FAIL failed"

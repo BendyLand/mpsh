@@ -92,7 +92,8 @@ MPSH_SRC_C = \
 	src/main.c \
 	src/xonsh_rt.c \
 	src/jobs.c \
-	src/transpile.c
+	src/transpile.c \
+	src/source_bash.c
 
 UNIX_PORT_SRC_C = $(addprefix ports/unix/,\
 	gccollect.c \

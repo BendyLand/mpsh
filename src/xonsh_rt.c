@@ -1701,7 +1701,8 @@ bool mpsh_is_alias(const char *name, size_t len) {
 bool mpsh_is_shell_builtin(const char *name, size_t len) {
     static const char *const builtins[] = {
         "cd", "pushd", "popd", "dirs", "jobs", "fg", "bg",
-        "export", "unset", "exit", "showcmd", "which", "history", NULL
+        "export", "unset", "exit", "showcmd", "which", "history",
+        "source-bash", "source_bash", "source", NULL
     };
     for (size_t i = 0; builtins[i]; i++) {
         if (strlen(builtins[i]) == len && memcmp(builtins[i], name, len) == 0) {

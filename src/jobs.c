@@ -44,6 +44,7 @@ typedef struct {
 #define MAX_JOBS 64
 
 static bool g_interactive_tty = false;
+static bool g_zoxide_enabled = false;
 static int g_tty_fd = STDIN_FILENO;
 static pid_t g_shell_pgid = 0;
 static struct termios g_shell_tmodes;
@@ -102,7 +103,8 @@ void mpsh_jobs_init(bool interactive) {
     g_interactive_tty = interactive && isatty(g_tty_fd);
     if (g_interactive_tty) {
         /* Loop until we are in the foreground if launched as job-controlled shell */
-        while (tcgetpgrp(g_tty_fd) != (g_shell_pgid = getpgrp())) {
+        pid_t tpgrp;
+        while ((tpgrp = tcgetpgrp(g_tty_fd)) >= 0 && tpgrp != (g_shell_pgid = getpgrp())) {
             kill(-g_shell_pgid, SIGTTIN);
         }
         mpsh_restore_shell_signals();
@@ -289,6 +291,39 @@ static void fd_printf(int fd, const char *fmt, ...) {
     }
 }
 
+void mpsh_set_zoxide_enabled(bool enabled) {
+    g_zoxide_enabled = enabled;
+}
+
+void mpsh_notify_chdir(const char *new_pwd) {
+    if (!g_zoxide_enabled || !new_pwd || !new_pwd[0]) {
+        return;
+    }
+    char zoxide_bin[PATH_MAX];
+    if (!mpsh_resolve_executable("zoxide", zoxide_bin, sizeof(zoxide_bin))) {
+        return;
+    }
+    char **child_envp = mpsh_env_build_envp(NULL, 0);
+    pid_t pid = fork();
+    if (pid == 0) {
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > 2) close(devnull);
+        }
+        char *zargv[5] = { zoxide_bin, "add", "--", (char *)new_pwd, NULL };
+        execve(zoxide_bin, zargv, child_envp);
+        _exit(0);
+    }
+    mpsh_env_free_envp(child_envp);
+    if (pid > 0) {
+        int status = 0;
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    }
+}
+
 /* Expand $VAR / ${VAR} and ~ in a string (used e.g. for $CDPATH entries and shell words) */
 static void expand_vars_and_tilde(const char *src, mpsh_buf_t *out) {
     mpsh_buf_t tmp;
@@ -406,6 +441,7 @@ static int do_cd_target(const char *raw_target, bool push_old, bool print_new, i
     char new_cwd[PATH_MAX];
     if (getcwd(new_cwd, sizeof(new_cwd))) {
         mpsh_env_set_cstr("PWD", new_cwd);
+        mpsh_notify_chdir(new_cwd);
         if (print_after) {
             fd_printf(out_fd, "%s\n", new_cwd);
         }
@@ -517,6 +553,7 @@ int mpsh_builtin_run(char **argv, size_t argc, int in_fd, int out_fd, int err_fd
         char new_cwd[PATH_MAX];
         if (getcwd(new_cwd, sizeof(new_cwd))) {
             mpsh_env_set_cstr("PWD", new_cwd);
+            mpsh_notify_chdir(new_cwd);
             fd_printf(out_fd, "%s\n", new_cwd);
         }
         free(top);
@@ -657,6 +694,23 @@ int mpsh_builtin_run(char **argv, size_t argc, int in_fd, int out_fd, int err_fd
         }
         #endif
         return 0;
+    }
+
+    if (strcmp(cmd, "source-bash") == 0 || strcmp(cmd, "source_bash") == 0) {
+        return mpsh_source_bash_cmd(argv, argc, out_fd, err_fd);
+    }
+
+    if (strcmp(cmd, "source") == 0) {
+        /* `source ~/.bashrc` (used by aliases like `s` / `src`): force reload if bash script */
+        char **sb_argv = calloc(argc + 2, sizeof(char *));
+        sb_argv[0] = "source-bash";
+        sb_argv[1] = "--reload";
+        for (size_t i = 1; i < argc; i++) {
+            sb_argv[i + 1] = argv[i];
+        }
+        int rc = mpsh_source_bash_cmd(sb_argv, argc + 1, out_fd, err_fd);
+        free(sb_argv);
+        return rc;
     }
 
     if (strcmp(cmd, "exit") == 0) {
@@ -1289,9 +1343,10 @@ static int execute_pipeline(mpsh_pipeline_t *pl, mpsh_subproc_mode_t mode,
 
         if (pid == 0) {
             /* ---- CHILD PROCESS ---- */
-            reset_child_signals();
-
-            /* Put in process group (avoid terminal takeover for captured/detached !(cmd)) */
+            /* IMPORTANT: setpgid() + tcsetpgrp() MUST run while SIGTTOU is still SIG_IGN!
+             * Resetting SIGTTOU to SIG_DFL before tcsetpgrp() causes the kernel tty driver
+             * to send SIGTTOU and immediately stop the child whenever the child wins the
+             * fork() scheduling race against the parent. */
             if (mode != MPSH_SUBPROC_CAPTURE_OBJ) {
                 pid_t my_pid = getpid();
                 pid_t target_pgid = (pgid == 0) ? my_pid : pgid;
@@ -1311,6 +1366,8 @@ static int execute_pipeline(mpsh_pipeline_t *pl, mpsh_subproc_mode_t mode,
                     }
                 }
             }
+
+            reset_child_signals();
 
             if (final_out_pipe[0] >= 0) {
                 close(final_out_pipe[0]);
