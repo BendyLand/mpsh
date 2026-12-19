@@ -186,6 +186,13 @@ typedef enum {
 
 mpsh_line_kind_t mpsh_classify_and_transpile(const char *src, mpsh_buf_t *out_py, bool is_single_repl);
 bool mpsh_needs_more_input(const char *src);
+size_t mpsh_compute_next_indent(const char *src, bool *out_in_multiline_str);
+bool mpsh_compute_auto_dedent(const char *block_so_far, const char *cur_line, size_t cur_len, size_t *out_new_indent);
+
+/* Enhanced Interactive Line Editor (readline_mpsh.c) */
+struct _vstr_t;
+int mpsh_readline_ex(struct _vstr_t *line, const char *prompt, size_t initial_indent,
+                     const char *block_so_far, bool is_continuation);
 
 /* Top-level execution (main.c) */
 int mpsh_eval_chunk(const char *src, bool is_interactive, int *out_forced_exit);

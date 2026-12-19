@@ -1974,3 +1974,310 @@ bool mpsh_needs_more_input(const char *src) {
     }
     return false;
 }
+
+/* ==========================================================================
+ * Multi-Line Block Auto-Indent & Auto-Dedent Analyzers
+ * ========================================================================== */
+
+typedef struct {
+    char opener;
+    size_t line_indent;
+} bracket_frame_t;
+
+static size_t measure_line_indent(const char *s, size_t len) {
+    size_t cols = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (s[i] == ' ') cols++;
+        else if (s[i] == '\t') cols += 4 - (cols % 4);
+        else break;
+    }
+    return cols;
+}
+
+/* Scan src tracking open quotes and open brackets; returns stack depth and sets *in_str */
+static size_t scan_open_brackets(const char *src, size_t len,
+                                 bracket_frame_t *stack, size_t max_stack,
+                                 bool *out_in_str) {
+    *out_in_str = false;
+    size_t sp = 0;
+    size_t line_start = 0;
+    size_t i = 0;
+
+    while (i < len) {
+        if (src[i] == '\n') {
+            line_start = i + 1;
+            i++;
+            continue;
+        }
+        if (src[i] == '\'' || src[i] == '"') {
+            char q = src[i];
+            bool triple = (i + 2 < len && src[i + 1] == q && src[i + 2] == q);
+            size_t nxt = skip_quoted_literal(src, len, i);
+            if (triple) {
+                if (nxt < i + 6 || !(src[nxt - 1] == q && src[nxt - 2] == q && src[nxt - 3] == q)) {
+                    *out_in_str = true;
+                    return sp;
+                }
+            } else {
+                if (nxt == len && (nxt == i + 1 || src[nxt - 1] != q || (nxt >= i + 2 && src[nxt - 2] == '\\'))) {
+                    if (len > 0 && src[len - 1] == '\\') {
+                        *out_in_str = true;
+                        return sp;
+                    }
+                }
+            }
+            /* Update line_start across any newlines inside triple-quoted string */
+            for (size_t k = i; k < nxt; k++) {
+                if (src[k] == '\n') line_start = k + 1;
+            }
+            i = nxt;
+            continue;
+        }
+        if (src[i] == '`') {
+            i++;
+            while (i < len && src[i] != '`') {
+                if (src[i] == '\\' && i + 1 < len) i++;
+                i++;
+            }
+            if (i >= len) {
+                *out_in_str = true;
+                return sp;
+            }
+            i++;
+            continue;
+        }
+        if (src[i] == '#') {
+            while (i < len && src[i] != '\n') i++;
+            continue;
+        }
+        if (src[i] == '(' || src[i] == '[' || src[i] == '{') {
+            if (sp < max_stack) {
+                stack[sp].opener = src[i];
+                stack[sp].line_indent = measure_line_indent(src + line_start, len - line_start);
+            }
+            sp++;
+        } else if (src[i] == ')' || src[i] == ']' || src[i] == '}') {
+            if (sp > 0) sp--;
+        }
+        i++;
+    }
+    return sp;
+}
+
+/* Strip trailing whitespace and `#` comment (outside quotes) from a single physical line */
+static size_t strip_line_code_len(const char *line, size_t len) {
+    size_t code_end = len;
+    size_t i = 0;
+    while (i < len) {
+        if (line[i] == '\'' || line[i] == '"') {
+            i = skip_quoted_literal(line, len, i);
+            continue;
+        }
+        if (line[i] == '#') {
+            code_end = i;
+            break;
+        }
+        i++;
+    }
+    while (code_end > 0 && (line[code_end - 1] == ' ' || line[code_end - 1] == '\t' || line[code_end - 1] == '\r')) {
+        code_end--;
+    }
+    return code_end;
+}
+
+size_t mpsh_compute_next_indent(const char *src, bool *out_in_multiline_str) {
+    if (out_in_multiline_str) {
+        *out_in_multiline_str = false;
+    }
+    if (!src || !src[0]) {
+        return 0;
+    }
+    size_t len = strlen(src);
+    bracket_frame_t stack[64];
+    bool in_str = false;
+    size_t depth = scan_open_brackets(src, len, stack, 64, &in_str);
+    if (in_str) {
+        if (out_in_multiline_str) {
+            *out_in_multiline_str = true;
+        }
+        return 0;
+    }
+
+    /* Locate last physical line of src */
+    const char *last_nl = strrchr(src, '\n');
+    const char *last_line = last_nl ? (last_nl + 1) : src;
+    size_t last_len = strlen(last_line);
+    size_t base_indent = measure_line_indent(last_line, last_len);
+    size_t code_len = strip_line_code_len(last_line, last_len);
+
+    /* Inside unclosed `(`, `[`, or `{`: indent one level inside the innermost opener */
+    if (depth > 0) {
+        size_t top_idx = (depth <= 64) ? (depth - 1) : 63;
+        size_t target = stack[top_idx].line_indent + 4;
+        return (base_indent > target) ? base_indent : target;
+    }
+
+    size_t ws = 0;
+    while (ws < code_len && (last_line[ws] == ' ' || last_line[ws] == '\t')) {
+        ws++;
+    }
+    if (ws >= code_len) {
+        return base_indent;
+    }
+
+    /* Block header ending in `:` -> increase indent by 4 spaces */
+    if (last_line[code_len - 1] == ':') {
+        return base_indent + 4;
+    }
+
+    /* Block-exiting statement (`return`, `break`, `continue`, `raise`, `pass`) -> decrease indent by 4 */
+    const char *stmt = last_line + ws;
+    size_t slen = code_len - ws;
+    static const char *const dedent_kws[] = { "return", "break", "continue", "raise", "pass", NULL };
+    for (size_t k = 0; dedent_kws[k]; k++) {
+        size_t kl = strlen(dedent_kws[k]);
+        if (slen >= kl && memcmp(stmt, dedent_kws[k], kl) == 0 &&
+            (slen == kl || !is_ident_cont(stmt[kl]))) {
+            return (base_indent >= 4) ? (base_indent - 4) : 0;
+        }
+    }
+
+    return base_indent;
+}
+
+typedef enum {
+    CLAUSE_NONE = 0,
+    CLAUSE_ELSE,
+    CLAUSE_ELIF,
+    CLAUSE_EXCEPT_FINALLY,
+    CLAUSE_CASE,
+} clause_kind_t;
+
+static bool line_matches_clause_opener(const char *stmt, size_t slen, clause_kind_t kind) {
+    if (slen == 0 || stmt[slen - 1] != ':') {
+        return false;
+    }
+    if (slen > 6 && memcmp(stmt, "async ", 6) == 0) {
+        stmt += 6;
+        slen -= 6;
+        while (slen > 0 && *stmt == ' ') { stmt++; slen--; }
+    }
+    static const char *const else_openers[] = { "if", "elif", "for", "while", "try", "except", NULL };
+    static const char *const elif_openers[] = { "if", "elif", NULL };
+    static const char *const exc_openers[]  = { "try", "except", NULL };
+    static const char *const case_openers[] = { "case", NULL };
+
+    const char *const *list = NULL;
+    switch (kind) {
+        case CLAUSE_ELSE:           list = else_openers; break;
+        case CLAUSE_ELIF:           list = elif_openers; break;
+        case CLAUSE_EXCEPT_FINALLY: list = exc_openers;  break;
+        case CLAUSE_CASE:           list = case_openers; break;
+        default: return false;
+    }
+    for (size_t i = 0; list[i]; i++) {
+        size_t kl = strlen(list[i]);
+        if (slen >= kl && memcmp(stmt, list[i], kl) == 0 &&
+            (slen == kl || !is_ident_cont(stmt[kl]))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool mpsh_compute_auto_dedent(const char *block_so_far, const char *cur_line, size_t cur_len, size_t *out_new_indent) {
+    if (!block_so_far || !block_so_far[0] || !cur_line || cur_len == 0) {
+        return false;
+    }
+    size_t cur_indent = 0;
+    while (cur_indent < cur_len && cur_line[cur_indent] == ' ') {
+        cur_indent++;
+    }
+    if (cur_indent == 0) {
+        return false;
+    }
+    const char *rest = cur_line + cur_indent;
+    size_t rlen = cur_len - cur_indent;
+
+    /* 1. Single closing bracket `)`, `]`, `}` on an auto-indented line */
+    if (rlen == 1 && (rest[0] == ')' || rest[0] == ']' || rest[0] == '}')) {
+        bracket_frame_t stack[64];
+        bool in_str = false;
+        size_t depth = scan_open_brackets(block_so_far, strlen(block_so_far), stack, 64, &in_str);
+        if (!in_str && depth > 0) {
+            bracket_frame_t top = stack[(depth <= 64) ? (depth - 1) : 63];
+            bool match = (top.opener == '(' && rest[0] == ')') ||
+                         (top.opener == '[' && rest[0] == ']') ||
+                         (top.opener == '{' && rest[0] == '}');
+            if (match && cur_indent > top.line_indent) {
+                *out_new_indent = top.line_indent;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /* 2. Clause header ending with `:` (`else:`, `elif ...:`, `except ...:`, `finally:`, `case ...:`) */
+    if (cur_indent < 4 || rlen < 5 || rest[rlen - 1] != ':') {
+        return false;
+    }
+    clause_kind_t kind = CLAUSE_NONE;
+    if (rlen == 5 && memcmp(rest, "else:", 5) == 0) {
+        kind = CLAUSE_ELSE;
+    } else if (rlen > 5 && memcmp(rest, "elif ", 5) == 0) {
+        kind = CLAUSE_ELIF;
+    } else if ((rlen == 8 && memcmp(rest, "finally:", 8) == 0) ||
+               (rlen >= 7 && memcmp(rest, "except", 6) == 0 &&
+                (rest[6] == ':' || rest[6] == ' ' || rest[6] == '*'))) {
+        kind = CLAUSE_EXCEPT_FINALLY;
+    } else if (rlen > 5 && memcmp(rest, "case ", 5) == 0) {
+        kind = CLAUSE_CASE;
+    }
+    if (kind == CLAUSE_NONE) {
+        return false;
+    }
+
+    /* Walk physical lines of block_so_far from bottom to top respecting enclosing indent */
+    size_t blen = strlen(block_so_far);
+    size_t pos = blen;
+    size_t min_indent_seen = cur_indent;
+
+    while (pos > 0) {
+        size_t line_end = pos;
+        if (block_so_far[line_end - 1] == '\n') {
+            line_end--;
+        }
+        size_t line_start = line_end;
+        while (line_start > 0 && block_so_far[line_start - 1] != '\n') {
+            line_start--;
+        }
+        pos = line_start;
+
+        const char *ln = block_so_far + line_start;
+        size_t llen = line_end - line_start;
+        size_t clen = strip_line_code_len(ln, llen);
+        size_t ws = 0;
+        while (ws < clen && (ln[ws] == ' ' || ln[ws] == '\t')) ws++;
+        if (ws >= clen) {
+            continue; /* Skip blank/comment lines */
+        }
+        size_t ind = measure_line_indent(ln, clen);
+        if (ind > min_indent_seen) {
+            continue; /* Inside an already-exited deeper block */
+        }
+        min_indent_seen = ind;
+
+        if (ind == cur_indent && line_matches_clause_opener(ln + ws, clen - ws, kind)) {
+            /* User already manually aligned with an open header at cur_indent */
+            return false;
+        }
+        if (ind == cur_indent - 4 && line_matches_clause_opener(ln + ws, clen - ws, kind)) {
+            *out_new_indent = cur_indent - 4;
+            return true;
+        }
+        if (ind < cur_indent - 4) {
+            break;
+        }
+    }
+    return false;
+}

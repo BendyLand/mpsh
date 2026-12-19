@@ -669,6 +669,114 @@ PYEOF
 )"
 assert_eq "tab completion works for aliases, commands, files, spaces, cd dirs, \$ENV, @.attr, and LCP grid" "$TAB_OUT" "TAB_COMPLETE_ALL_OK"
 
+echo "=== 12. Multi-Line Block Auto-Indent, Prompt Column Alignment, Auto-Dedent & Shift-Tab ==="
+BLOCK_OUT="$(MPSH_BIN="$MPSH" python3 - <<'PYEOF'
+import fcntl, os, pty, re, select, struct, subprocess, termios, time
+
+mpsh_bin = os.environ["MPSH_BIN"]
+master, slave = pty.openpty()
+# Set 100x30 terminal size so prompt alignment isn't capped by narrow fallback
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+
+def child_setup():
+    os.setsid()
+    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+
+p = subprocess.Popen(
+    [mpsh_bin, "--no-rc"],
+    stdin=slave, stdout=slave, stderr=slave,
+    preexec_fn=child_setup, close_fds=True
+)
+os.close(slave)
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+def strip_ansi(s):
+    return ANSI_RE.sub("", s)
+
+def drain_until(marker, timeout=4.0):
+    buf = b""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        r, _, _ = select.select([master], [], [], 0.03)
+        if r:
+            try:
+                chunk = os.read(master, 4096)
+                if not chunk:
+                    break
+                buf += chunk
+                if marker in buf:
+                    return buf.decode("utf-8", "replace")
+            except OSError:
+                break
+    return buf.decode("utf-8", "replace")
+
+banner_and_ps1 = drain_until(b"@\x1b[0m ")
+ps1_visible = strip_ansi(banner_and_ps1.splitlines()[-1])
+ps1_cols = len(ps1_visible)
+assert ps1_cols >= 10, f"unexpected ps1: {ps1_visible!r}"
+
+# 1. Start a `def` block -> verify continuation prompt aligns to exact column `ps1_cols` + 4 auto-indent spaces!
+os.write(master, b"def classify(nums):\r")
+cont1 = drain_until(b"...").encode() + drain_until(b"    ", timeout=1.0).encode()
+cont1_line = strip_ansi(cont1.decode("utf-8", "replace").split("\r\n")[-1])
+# cont1_line is `<padding>... ` (ps1_cols chars) + `    ` (4 auto-indent spaces)
+assert len(cont1_line) == ps1_cols + 4, f"misaligned continuation: got {len(cont1_line)} ({cont1_line!r}), expected {ps1_cols + 4} (ps1={ps1_visible!r})"
+
+# 2. Type nested for/if/else WITHOUT pressing Backspace on `else:`, then smart 4-space Backspace x2 before `return`, then single Enter!
+os.write(master, b"out = []\r")
+drain_until(b"...")
+os.write(master, b"for n in nums:\r")
+drain_until(b"...")
+os.write(master, b"if n % 2 == 0:\r")
+drain_until(b"...")
+os.write(master, b'out.append("E")\r')
+drain_until(b"...")
+# Type `else:` directly at indent 12 -> live auto-dedents to indent 8!
+os.write(master, b"else:\r")
+drain_until(b"...")
+os.write(master, b'out.append("O")\r')
+drain_until(b"...")
+# Two smart Backspaces dedent 12 -> 8 -> 4; `return` auto-dedents next line 4 -> 0!
+os.write(master, b'\x7f\x7freturn "-".join(out)\r')
+drain_until(b"...")
+# Single Enter on blank continuation line submits the function!
+os.write(master, b"\r")
+drain_until(b"@\x1b[0m ")
+
+os.write(master, b"print(classify([1, 2, 3, 4]))\r")
+res = drain_until(b"@\x1b[0m ")
+assert "O-E-O-E" in res, f"classify execution failed: {res!r}"
+
+# 3. Shift-Tab (`\x1b[Z`) dedent + closing bracket `]` auto-dedent
+os.write(master, b"items = [\r")
+drain_until(b"...")
+os.write(master, b'"alpha",\r')
+drain_until(b"...")
+os.write(master, b'"beta",\r')
+drain_until(b"...")
+os.write(master, b"]\r")
+drain_until(b"@\x1b[0m ")
+
+os.write(master, b"if True:\r")
+drain_until(b"...")
+os.write(master, b"    x_st = 99\x1b[Z\r")  # typed 4 extra spaces (total 8), Shift-Tab dedents back to 4!
+drain_until(b"...")
+os.write(master, b"\r")  # single Enter on auto-indented blank line!
+drain_until(b"@\x1b[0m ")
+
+os.write(master, b"print(items, x_st)\r")
+res2 = drain_until(b"@\x1b[0m ")
+assert "['alpha', 'beta'] 99" in res2, f"bracket/shift-tab block failed: {res2!r}"
+
+os.write(master, b"exit\r")
+p.wait(timeout=3)
+os.close(master)
+print("BLOCK_QOL_ALL_OK")
+PYEOF
+)"
+assert_eq "column-aligned continuation prompt, auto-indent, auto-dedent, smart Backspace, Shift-Tab, and single-Enter submit pass" "$BLOCK_OUT" "BLOCK_QOL_ALL_OK"
+
 echo ""
 echo "========================================="
 echo "Test Summary: $PASS passed, $FAIL failed"

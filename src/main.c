@@ -5,6 +5,7 @@
 #include <limits.h>
 #include <pwd.h>
 #include <signal.h>
+#include <sys/ioctl.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -333,9 +334,81 @@ char *mpsh_format_prompt(void) {
  * Interactive Hybrid REPL & Script File Execution
  * ========================================================================== */
 
-static int read_repl_line(vstr_t *line, const char *prompt_str) {
+/* Measure visible terminal column width of the last line of `ps1` (stripping ANSI escapes & UTF-8 cont bytes) */
+static size_t visible_prompt_last_line_cols(const char *ps1) {
+    if (!ps1) return 0;
+    const char *last_nl = strrchr(ps1, '\n');
+    const char *s = last_nl ? (last_nl + 1) : ps1;
+    size_t cols = 0;
+    for (size_t i = 0; s[i];) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == 0x01 || c == 0x02 || c == '\r') {
+            i++;
+            continue;
+        }
+        if (c == 0x1b) {
+            i++;
+            if (s[i] == '[') { /* CSI: ESC [ ... <0x40..0x7E> */
+                i++;
+                while (s[i] && !((unsigned char)s[i] >= 0x40 && (unsigned char)s[i] <= 0x7e)) {
+                    i++;
+                }
+                if (s[i]) i++;
+            } else if (s[i] == ']') { /* OSC: ESC ] ... (BEL or ST) */
+                i++;
+                while (s[i]) {
+                    if ((unsigned char)s[i] == 0x07) { i++; break; }
+                    if ((unsigned char)s[i] == 0x1b && s[i + 1] == '\\') { i += 2; break; }
+                    i++;
+                }
+            } else if (s[i]) {
+                i++;
+            }
+            continue;
+        }
+        /* Count UTF-8 leading codepoint bytes (ignore continuation bytes 10xxxxxx) */
+        if ((c & 0xc0) != 0x80 && c >= 0x20) {
+            cols++;
+        }
+        i++;
+    }
+    return cols;
+}
+
+/* Build a continuation prompt right-aligned to the exact column where `ps1` ends */
+static char *format_aligned_continuation_prompt(const char *ps1) {
+    size_t cols = visible_prompt_last_line_cols(ps1);
+    struct winsize ws;
+    size_t term_cols = 80;
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col >= 20) {
+        term_cols = ws.ws_col;
+    }
+    if (cols > term_cols / 2) {
+        cols = term_cols / 2;
+    }
+
+    mpsh_buf_t pb;
+    mpsh_buf_init(&pb);
+    if (cols >= 4) {
+        for (size_t i = 0; i < cols - 4; i++) {
+            mpsh_buf_push(&pb, ' ');
+        }
+        mpsh_buf_puts(&pb, "\033[2m...\033[0m ");
+    } else if (cols >= 2) {
+        for (size_t i = 0; i < cols - 2; i++) {
+            mpsh_buf_push(&pb, ' ');
+        }
+        mpsh_buf_puts(&pb, "\033[2m.\033[0m ");
+    } else {
+        mpsh_buf_puts(&pb, "\033[2m...\033[0m ");
+    }
+    return pb.data;
+}
+
+static int read_repl_line_ex(vstr_t *line, const char *prompt_str, size_t initial_indent,
+                             const char *block_so_far, bool is_continuation) {
     mp_hal_stdio_mode_raw();
-    int ret = readline(line, prompt_str);
+    int ret = mpsh_readline_ex(line, prompt_str, initial_indent, block_so_far, is_continuation);
     mp_hal_stdio_mode_orig();
     return ret;
 }
@@ -356,17 +429,20 @@ static int run_interactive_repl(void) {
         mpsh_buf_clear(&chunk);
 
         char *ps1 = mpsh_format_prompt();
+        char *ps2 = format_aligned_continuation_prompt(ps1);
         vstr_reset(&line);
-        int r = read_repl_line(&line, ps1);
+        int r = read_repl_line_ex(&line, ps1, 0, NULL, false);
         free(ps1);
 
         if (r == CHAR_CTRL_D) {
             if (line.len == 0) {
+                free(ps2);
                 printf("\n");
                 break;
             }
         }
         if (r == CHAR_CTRL_C) {
+            free(ps2);
             printf("\n");
             continue;
         }
@@ -374,8 +450,10 @@ static int run_interactive_repl(void) {
         mpsh_buf_append(&chunk, line.buf ? line.buf : "", line.len);
 
         while (mpsh_needs_more_input(chunk.data ? chunk.data : "")) {
+            bool in_mstr = false;
+            size_t next_indent = mpsh_compute_next_indent(chunk.data ? chunk.data : "", &in_mstr);
             vstr_reset(&line);
-            int r2 = read_repl_line(&line, ".... ");
+            int r2 = read_repl_line_ex(&line, ps2, next_indent, chunk.data ? chunk.data : "", true);
             if (r2 == CHAR_CTRL_C) {
                 printf("\n");
                 mpsh_buf_clear(&chunk);
@@ -385,9 +463,15 @@ static int run_interactive_repl(void) {
                 mpsh_buf_push(&chunk, '\n');
                 break;
             }
+            if (!in_mstr && line.len == 0) {
+                /* Blank (or cleared auto-indent) line terminates multi-line block! */
+                mpsh_buf_push(&chunk, '\n');
+                break;
+            }
             mpsh_buf_push(&chunk, '\n');
             mpsh_buf_append(&chunk, line.buf ? line.buf : "", line.len);
         }
+        free(ps2);
 
         if (chunk.len == 0) {
             continue;

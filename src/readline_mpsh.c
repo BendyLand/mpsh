@@ -32,6 +32,9 @@ typedef struct {
     char last_nl;
     const char *prompt;
     char *saved_draft;          /* Preserves typed input while scrolling Up/Down through history */
+    bool is_continuation;       /* True on secondary multi-line continuation lines */
+    const char *block_so_far;   /* Preceding lines of active multi-line block */
+    bool line_auto_dedented;    /* Guards against auto-dedenting the same line twice */
 } mpsh_rl_state_t;
 
 static mpsh_rl_state_t rl;
@@ -205,7 +208,7 @@ static void print_completion_grid(const mpsh_completions_t *comps) {
 static void handle_tab_completion(void) {
     const char *cur_line = vstr_str(rl.line) + rl.orig_line_len;
     size_t cursor_in_line = rl.cursor_pos - rl.orig_line_len;
-    bool is_cont = (rl.prompt != NULL && strcmp(rl.prompt, ".... ") == 0);
+    bool is_cont = rl.is_continuation;
 
     mpsh_completions_t comps;
     mpsh_complete_line(cur_line, cursor_in_line, is_cont, &comps);
@@ -356,6 +359,25 @@ int readline_process_char(int c) {
             goto backward_kill_word;
         }
         if (process_nl(c)) {
+            /* On a continuation line outside multi-line strings, pressing Enter on a
+             * whitespace-only (auto-indented) line clears the spaces and finishes the block! */
+            if (rl.is_continuation && rl.line->len > rl.orig_line_len) {
+                bool all_ws = true;
+                for (size_t i = rl.orig_line_len; i < rl.line->len; i++) {
+                    if (rl.line->buf[i] != ' ' && rl.line->buf[i] != '\t') {
+                        all_ws = false;
+                        break;
+                    }
+                }
+                if (all_ws) {
+                    bool in_mstr = false;
+                    mpsh_compute_next_indent(rl.block_so_far, &in_mstr);
+                    if (!in_mstr) {
+                        vstr_cut_tail_bytes(rl.line, rl.line->len - rl.orig_line_len);
+                        redraw_line_region(old_cursor, rl.orig_line_len, rl.orig_line_len);
+                    }
+                }
+            }
             mp_hal_stdout_tx_str("\r\n");
             free(rl.saved_draft);
             rl.saved_draft = NULL;
@@ -366,10 +388,22 @@ int readline_process_char(int c) {
             rl.escape_seq = ESEQ_ESC;
             return -1;
         }
-        if (c == 8 || c == 127) { /* Backspace */
+        if (c == 8 || c == 127) { /* Backspace (4-space tab-stop aware in leading indentation!) */
             if (rl.cursor_pos > rl.orig_line_len) {
-                vstr_cut_out_bytes(rl.line, rl.cursor_pos - 1, 1);
-                redraw_line_region(old_cursor, old_cursor - 1, old_cursor - 1);
+                size_t col = rl.cursor_pos - rl.orig_line_len;
+                bool in_leading_spaces = true;
+                for (size_t i = rl.orig_line_len; i < rl.cursor_pos; i++) {
+                    if (rl.line->buf[i] != ' ') {
+                        in_leading_spaces = false;
+                        break;
+                    }
+                }
+                size_t step = 1;
+                if (in_leading_spaces && (rl.is_continuation || col >= 4)) {
+                    step = ((col - 1) % 4) + 1;
+                }
+                vstr_cut_out_bytes(rl.line, rl.cursor_pos - step, step);
+                redraw_line_region(old_cursor, old_cursor - step, old_cursor - step);
             }
             return -1;
         }
@@ -380,6 +414,27 @@ int readline_process_char(int c) {
         if (32 <= c && c <= 255) {
             vstr_ins_byte(rl.line, rl.cursor_pos, (byte)c);
             redraw_line_region(old_cursor, old_cursor, old_cursor + 1);
+
+            /* Live auto-dedent on `else:`, `elif ...:`, `except ...:`, `finally:`, `case ...:`, or `)`/`]`/`}` */
+            if (rl.is_continuation && !rl.line_auto_dedented && rl.cursor_pos == rl.line->len &&
+                (c == ':' || c == ')' || c == ']' || c == '}')) {
+                const char *cline = rl.line->buf + rl.orig_line_len;
+                size_t clen = rl.line->len - rl.orig_line_len;
+                size_t new_indent = 0;
+                if (mpsh_compute_auto_dedent(rl.block_so_far, cline, clen, &new_indent)) {
+                    size_t cur_indent = 0;
+                    while (cur_indent < clen && cline[cur_indent] == ' ') {
+                        cur_indent++;
+                    }
+                    if (cur_indent > new_indent) {
+                        size_t diff = cur_indent - new_indent;
+                        size_t cur_now = rl.cursor_pos;
+                        vstr_cut_out_bytes(rl.line, rl.orig_line_len, diff);
+                        rl.line_auto_dedented = true;
+                        redraw_line_region(cur_now, rl.orig_line_len, cur_now - diff);
+                    }
+                }
+            }
             return -1;
         }
         return -1;
@@ -457,6 +512,22 @@ backward_kill_word:
             if (c == 'C') goto forward_word;
         }
 
+        if (c == 'Z' && plen == 0) { /* Shift-Tab: dedent line by up to 4 spaces */
+            size_t clen = rl.line->len - rl.orig_line_len;
+            size_t lead = 0;
+            while (lead < clen && rl.line->buf[rl.orig_line_len + lead] == ' ') {
+                lead++;
+            }
+            if (lead > 0) {
+                size_t rem = ((lead - 1) % 4) + 1;
+                vstr_cut_out_bytes(rl.line, rl.orig_line_len, rem);
+                size_t new_cur = (old_cursor >= rl.orig_line_len + rem)
+                    ? (old_cursor - rem)
+                    : rl.orig_line_len;
+                redraw_line_region(old_cursor, rl.orig_line_len, new_cur);
+            }
+            return -1;
+        }
         if (c == 'A') {
 hist_up:
             if (rl.hist_cur + 1 < MICROPY_READLINE_HISTORY_SIZE &&
@@ -561,13 +632,26 @@ void readline_init(vstr_t *line, const char *prompt) {
     rl.hist_cur = -1;
     rl.cursor_pos = rl.orig_line_len;
     rl.prompt = prompt;
+    rl.is_continuation = false;
+    rl.block_so_far = NULL;
+    rl.line_auto_dedented = false;
     free(rl.saved_draft);
     rl.saved_draft = NULL;
     mp_hal_stdout_tx_str(prompt);
 }
 
-int readline(vstr_t *line, const char *prompt) {
+int mpsh_readline_ex(vstr_t *line, const char *prompt, size_t initial_indent,
+                     const char *block_so_far, bool is_continuation) {
     readline_init(line, prompt);
+    rl.is_continuation = is_continuation;
+    rl.block_so_far = block_so_far;
+    if (initial_indent > 0) {
+        for (size_t i = 0; i < initial_indent; i++) {
+            vstr_add_byte(line, ' ');
+        }
+        mp_hal_stdout_tx_strn(line->buf + rl.orig_line_len, initial_indent);
+        rl.cursor_pos = line->len;
+    }
     for (;;) {
         int c = mp_hal_stdin_rx_chr();
         int r = readline_process_char(c);
@@ -579,8 +663,20 @@ int readline(vstr_t *line, const char *prompt) {
     }
 }
 
+int readline(vstr_t *line, const char *prompt) {
+    return mpsh_readline_ex(line, prompt, 0, NULL, false);
+}
+
 void readline_push_history(const char *line) {
-    if (line[0] != '\0' &&
+    /* Skip empty or whitespace-only lines so blank continuation terminators don't clutter history */
+    bool has_non_ws = false;
+    for (size_t i = 0; line[i]; i++) {
+        if (line[i] != ' ' && line[i] != '\t') {
+            has_non_ws = true;
+            break;
+        }
+    }
+    if (has_non_ws &&
         (MP_STATE_PORT(readline_hist)[0] == NULL ||
          strcmp(MP_STATE_PORT(readline_hist)[0], line) != 0)) {
         char * dup = gc_strdup_maybe(line);

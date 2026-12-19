@@ -753,9 +753,12 @@ void mpsh_complete_line(const char *line, size_t cursor_pos, bool is_continuatio
     }
     if (only_ws) {
         if (is_continuation) {
-            /* Inside multi-line Python block (`.... ` prompt), leading Tab inserts 4 spaces */
+            /* Inside multi-line block, leading Tab snaps to next 4-space tab stop */
+            size_t step = 4 - (cursor_pos % 4);
+            char spaces[5] = "    ";
+            spaces[step] = '\0';
             out->replace_start = cursor_pos;
-            comp_add(out, "    ", "    ", false, '\0');
+            comp_add(out, spaces, spaces, false, '\0');
         }
         return;
     }
