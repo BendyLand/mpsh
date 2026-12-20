@@ -2,7 +2,6 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <limits.h>
-#include <pwd.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -254,6 +253,7 @@ static void complete_filepath_token(const char *raw_tok, size_t raw_len,
             mpsh_buf_free(&clean);
             return;
         }
+#ifndef _WIN32
         const char *upref = ctok + 1;
         size_t ulen = clen - 1;
         setpwent();
@@ -268,6 +268,7 @@ static void complete_filepath_token(const char *raw_tok, size_t raw_len,
             }
         }
         endpwent();
+#endif
         mpsh_buf_free(&clean);
         return;
     }
@@ -324,7 +325,7 @@ static void complete_filepath_token(const char *raw_tok, size_t raw_len,
         if (mpsh_env_lookup_cstr("CDPATH", 6, &cdpath_val) && cdpath_val.len > 0) {
             const char *p = cdpath_val.data;
             while (*p) {
-                const char *sep = strchr(p, ':');
+                const char *sep = strchr(p, MPSH_PATH_SEP);
                 size_t elen = sep ? (size_t)(sep - p) : strlen(p);
                 if (elen > 0) {
                     char *raw_entry = strndup(p, elen);

@@ -59,6 +59,17 @@ make -j4
 make test
 ```
 
+### Cross-Platform Release Archives
+
+To cross-compile standalone release binaries for **Linux** (static `musl`), **macOS**, and **Windows** across both **`x86_64`** and **`arm64`** and bundle each into `dist/mpsh-<version>-<os>-<arch>.tar.gz` (requires [Zig](https://ziglang.org/download/) `>= 0.12` on `PATH`):
+
+```bash
+make release
+# or directly:
+./scripts/build_releases.sh               # builds all 6 targets + dist/SHA256SUMS
+./scripts/build_releases.sh --version 0.2.0 linux-x86_64 macos-arm64
+```
+
 ## Usage
 
 ```bash

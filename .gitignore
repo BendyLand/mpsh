@@ -2,5 +2,7 @@ idea.md
 micropython
 xonsh
 /build/
+/dist/
 /mpsh
+/mpsh.exe
 

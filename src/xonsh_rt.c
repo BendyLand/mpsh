@@ -2,23 +2,26 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
-#include <fnmatch.h>
 #include <limits.h>
-#include <poll.h>
-#include <pwd.h>
-#include <regex.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
-#include <sys/wait.h>
 #include <unistd.h>
+
+#ifndef _WIN32
+#include <poll.h>
+#include <regex.h>
+#include <sys/wait.h>
+#endif
 
 #include "mpsh.h"
 
+#ifndef _WIN32
 extern char **environ;
+#endif
 
 /* ==========================================================================
  * Growable byte/string buffer helpers
@@ -135,7 +138,7 @@ static void mp_obj_to_str_buf(mp_obj_t obj, mpsh_buf_t *out, bool is_path_key) {
         mp_obj_get_array(obj, &len, &items);
         for (size_t i = 0; i < len; i++) {
             if (i > 0) {
-                mpsh_buf_push(out, ':');
+                mpsh_buf_push(out, MPSH_PATH_SEP);
             }
             mp_obj_to_str_buf(items[i], out, false);
         }
@@ -156,7 +159,7 @@ static mp_obj_t split_colon_to_list(const char *val) {
     }
     const char *p = val;
     while (1) {
-        const char *sep = strchr(p, ':');
+        const char *sep = strchr(p, MPSH_PATH_SEP);
         if (!sep) {
             if (*p) {
                 mp_obj_list_append(list, mp_obj_new_str_from_cstr(p));
@@ -705,12 +708,12 @@ static void env_maybe_sync_os(mpsh_env_obj_t *env, mp_obj_t key_obj, mp_obj_t va
         return;
     }
     if (is_del || is_delete_var(val_obj)) {
-        unsetenv(kstr);
+        mpsh_unsetenv(kstr);
     } else {
         mpsh_buf_t b;
         mpsh_buf_init(&b);
         mp_obj_to_str_buf(val_obj, &b, is_path_var_name(kstr, klen));
-        setenv(kstr, b.data ? b.data : "", 1);
+        mpsh_setenv(kstr, b.data ? b.data : "");
         mpsh_buf_free(&b);
     }
 }
@@ -1137,6 +1140,36 @@ static void drain_fd_nonblock(int *fd_ptr, mpsh_buf_t *buf) {
     if (*fd_ptr < 0) {
         return;
     }
+#ifdef _WIN32
+    HANDLE h = (HANDLE)_get_osfhandle(*fd_ptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        close(*fd_ptr);
+        *fd_ptr = -1;
+        return;
+    }
+    char tmp[4096];
+    for (;;) {
+        DWORD avail = 0;
+        if (!PeekNamedPipe(h, NULL, 0, NULL, &avail, NULL)) {
+            /* Broken pipe / EOF */
+            close(*fd_ptr);
+            *fd_ptr = -1;
+            break;
+        }
+        if (avail == 0) {
+            break;
+        }
+        DWORD to_read = avail < sizeof(tmp) ? avail : (DWORD)sizeof(tmp);
+        int n = _read(*fd_ptr, tmp, to_read);
+        if (n > 0) {
+            mpsh_buf_append(buf, tmp, (size_t)n);
+        } else {
+            close(*fd_ptr);
+            *fd_ptr = -1;
+            break;
+        }
+    }
+#else
     char tmp[4096];
     for (;;) {
         ssize_t n = read(*fd_ptr, tmp, sizeof(tmp));
@@ -1150,20 +1183,62 @@ static void drain_fd_nonblock(int *fd_ptr, mpsh_buf_t *buf) {
             if (errno == EINTR) {
                 continue;
             }
+#ifdef EWOULDBLOCK
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
                 break;
             }
+#else
+            if (errno == EAGAIN) {
+                break;
+            }
+#endif
             close(*fd_ptr);
             *fd_ptr = -1;
             break;
         }
     }
+#endif
 }
 
 void mpsh_cmd_pipeline_wait(mpsh_cmd_pipeline_obj_t *self) {
     if (self->ended) {
         return;
     }
+#ifdef _WIN32
+    while (self->out_fd >= 0 || self->err_fd >= 0) {
+        size_t before = self->raw_out_buf.len + self->raw_err_buf.len;
+        drain_fd_nonblock(&self->out_fd, &self->raw_out_buf);
+        drain_fd_nonblock(&self->err_fd, &self->raw_err_buf);
+        if (self->out_fd < 0 && self->err_fd < 0) {
+            break;
+        }
+        if (self->raw_out_buf.len + self->raw_err_buf.len == before) {
+            if (self->last_pid > 0) {
+                HANDLE hProc = (HANDLE)(intptr_t)self->last_pid;
+                if (WaitForSingleObject(hProc, 10) == WAIT_OBJECT_0) {
+                    drain_fd_nonblock(&self->out_fd, &self->raw_out_buf);
+                    drain_fd_nonblock(&self->err_fd, &self->raw_err_buf);
+                    if (self->out_fd >= 0) { close(self->out_fd); self->out_fd = -1; }
+                    if (self->err_fd >= 0) { close(self->err_fd); self->err_fd = -1; }
+                    break;
+                }
+            } else {
+                Sleep(5);
+            }
+        }
+    }
+    if (self->last_pid > 0) {
+        HANDLE hProc = (HANDLE)(intptr_t)self->last_pid;
+        WaitForSingleObject(hProc, INFINITE);
+        DWORD code = 0;
+        if (GetExitCodeProcess(hProc, &code)) {
+            self->returncode = (int)code;
+        }
+        CloseHandle(hProc);
+        self->last_pid = 0;
+    }
+    self->ended = true;
+#else
     /* Drain stdout/stderr pipes using poll until EOF and waitpid completes */
     while (self->out_fd >= 0 || self->err_fd >= 0) {
         struct pollfd pfds[2];
@@ -1207,6 +1282,7 @@ void mpsh_cmd_pipeline_wait(mpsh_cmd_pipeline_obj_t *self) {
         }
     }
     self->ended = true;
+#endif
 }
 
 /* Format stdout matching Xonsh's CommandPipeline.get_formatted_lines:
@@ -1454,7 +1530,16 @@ static void cmd_pipeline_attr(mp_obj_t self_in, qstr attr, mp_obj_t *dest) {
         return;
     }
     if (attr == MP_QSTR_pid) {
-        dest[0] = (self->last_pid > 0) ? MP_OBJ_NEW_SMALL_INT(self->last_pid) : mp_const_none;
+#ifdef _WIN32
+        if (self->last_pid > 0 && !self->ended) {
+            DWORD pid = GetProcessId((HANDLE)(intptr_t)self->last_pid);
+            dest[0] = (pid > 0) ? mp_obj_new_int_from_uint(pid) : mp_const_none;
+        } else {
+            dest[0] = (self->pgid > 0) ? mp_obj_new_int((mp_int_t)self->pgid) : mp_const_none;
+        }
+#else
+        dest[0] = (self->last_pid > 0) ? mp_obj_new_int((mp_int_t)self->last_pid) : mp_const_none;
+#endif
         return;
     }
     if (attr == MP_QSTR_args) {
@@ -1712,19 +1797,43 @@ bool mpsh_is_shell_builtin(const char *name, size_t len) {
     return false;
 }
 
+static bool check_exec_candidate(const char *cand, char *out_path, size_t out_sz) {
+#ifdef _WIN32
+    static const char *const exts[] = { "", ".exe", ".cmd", ".bat", ".com", NULL };
+    char buf[PATH_MAX];
+    for (size_t i = 0; exts[i]; i++) {
+        snprintf(buf, sizeof(buf), "%s%s", cand, exts[i]);
+        struct stat st;
+        if (stat(buf, &st) == 0 && !S_ISDIR(st.st_mode)) {
+            /* On Windows stat succeeds on non-exe files too; require extension if no dot in basename */
+            const char *sl = strrchr(buf, '/');
+            const char *bsl = strrchr(buf, '\\');
+            const char *base = (bsl && (!sl || bsl > sl)) ? (bsl + 1) : (sl ? sl + 1 : buf);
+            if (strchr(base, '.') != NULL) {
+                if (out_path && out_sz > 0) snprintf(out_path, out_sz, "%s", buf);
+                return true;
+            }
+        }
+    }
+    return false;
+#else
+    struct stat st;
+    if (stat(cand, &st) == 0 && !S_ISDIR(st.st_mode) && access(cand, X_OK) == 0) {
+        if (out_path && out_sz > 0) {
+            snprintf(out_path, out_sz, "%s", cand);
+        }
+        return true;
+    }
+    return false;
+#endif
+}
+
 bool mpsh_resolve_executable(const char *name, char *out_path, size_t out_sz) {
     if (!name || !*name) {
         return false;
     }
-    if (strchr(name, '/')) {
-        struct stat st;
-        if (stat(name, &st) == 0 && !S_ISDIR(st.st_mode) && access(name, X_OK) == 0) {
-            if (out_path && out_sz > 0) {
-                snprintf(out_path, out_sz, "%s", name);
-            }
-            return true;
-        }
-        return false;
+    if (strchr(name, '/') || strchr(name, '\\')) {
+        return check_exec_candidate(name, out_path, out_sz);
     }
     mpsh_env_obj_t *env = MP_OBJ_TO_PTR(mpsh_get_env_obj());
     mp_map_t *map = mp_obj_dict_get_map(env->dict);
@@ -1748,28 +1857,20 @@ bool mpsh_resolve_executable(const char *name, char *out_path, size_t out_sz) {
             snprintf(candidate, sizeof(candidate), "%s/%s",
                      (exp_dir.data && exp_dir.len > 0) ? exp_dir.data : ".", name);
             mpsh_buf_free(&exp_dir);
-            struct stat st;
-            if (stat(candidate, &st) == 0 && !S_ISDIR(st.st_mode) && access(candidate, X_OK) == 0) {
-                if (out_path && out_sz > 0) {
-                    snprintf(out_path, out_sz, "%s", candidate);
-                }
+            if (check_exec_candidate(candidate, out_path, out_sz)) {
                 return true;
             }
         }
     } else if (mp_obj_is_str(el->value)) {
         const char *p = mp_obj_str_get_str(el->value);
         while (*p) {
-            const char *sep = strchr(p, ':');
+            const char *sep = strchr(p, MPSH_PATH_SEP);
             size_t dlen = sep ? (size_t)(sep - p) : strlen(p);
             if (dlen < sizeof(candidate) - strlen(name) - 2) {
                 memcpy(candidate, p, dlen);
                 candidate[dlen] = '/';
                 strcpy(candidate + dlen + 1, name);
-                struct stat st;
-                if (stat(candidate, &st) == 0 && !S_ISDIR(st.st_mode) && access(candidate, X_OK) == 0) {
-                    if (out_path && out_sz > 0) {
-                        snprintf(out_path, out_sz, "%s", candidate);
-                    }
+                if (check_exec_candidate(candidate, out_path, out_sz)) {
                     return true;
                 }
             }
@@ -1797,7 +1898,7 @@ void mpsh_expand_tilde(const char *in, mpsh_buf_t *out) {
         char home_buf[PATH_MAX];
         const char *home = mpsh_env_get_cstr("HOME", home_buf, sizeof(home_buf));
         if (!home) {
-            home = getenv("HOME");
+            home = mpsh_os_home();
         }
         if (home) {
             mpsh_buf_puts(out, home);
@@ -1807,6 +1908,7 @@ void mpsh_expand_tilde(const char *in, mpsh_buf_t *out) {
             return;
         }
     } else {
+#ifndef _WIN32
         char uname[256];
         if (ulen < sizeof(uname)) {
             memcpy(uname, in + 1, ulen);
@@ -1820,6 +1922,7 @@ void mpsh_expand_tilde(const char *in, mpsh_buf_t *out) {
                 return;
             }
         }
+#endif
     }
     mpsh_buf_puts(out, in);
 }
@@ -1851,6 +1954,7 @@ static int cmp_cstr_ptr(const void *a, const void *b) {
     return strcmp(*(const char *const *)a, *(const char *const *)b);
 }
 
+#ifndef _WIN32
 /* Convert Python regex shorthand (\w, \d, \s) to POSIX ERE classes & anchor ^...$ */
 static void build_anchored_ere(const char *pat, mpsh_buf_t *ere) {
     mpsh_buf_push(ere, '^');
@@ -1908,6 +2012,7 @@ static void build_anchored_ere(const char *pat, mpsh_buf_t *ere) {
     mpsh_buf_push(ere, ')');
     mpsh_buf_push(ere, '$');
 }
+#endif
 
 static bool has_glob_meta(const char *s) {
     for (; *s; s++) {
@@ -2003,6 +2108,19 @@ static void glob_walk_segments(const char *dir_fs, const char *dir_disp,
         return;
     }
 
+#ifdef _WIN32
+    mp_obj_t win_rx = MP_OBJ_NULL;
+    if (is_regex) {
+        mpsh_buf_t pat_b;
+        mpsh_buf_init(&pat_b);
+        mpsh_buf_printf(&pat_b, "^(%s)$", seg);
+        mp_obj_t mod_args[1] = { MP_OBJ_NEW_QSTR(MP_QSTR_re) };
+        mp_obj_t re_mod = mp_builtin___import__(1, mod_args);
+        mp_obj_t comp_fn = mp_load_attr(re_mod, MP_QSTR_compile);
+        win_rx = mp_call_function_1(comp_fn, mp_obj_new_str_from_cstr(pat_b.data ? pat_b.data : "^()$"));
+        mpsh_buf_free(&pat_b);
+    }
+#else
     regex_t rx;
     if (is_regex) {
         mpsh_buf_t ere;
@@ -2014,6 +2132,7 @@ static void glob_walk_segments(const char *dir_fs, const char *dir_disp,
             mp_raise_ValueError(MP_ERROR_TEXT("invalid regex glob segment"));
         }
     }
+#endif
 
     bool allow_dot = dotglob || (seg[0] == '.') || (is_regex && seg[0] == '\\' && seg[1] == '.');
     DIR *d = opendir(dir_fs[0] ? dir_fs : ".");
@@ -2028,9 +2147,16 @@ static void glob_walk_segments(const char *dir_fs, const char *dir_disp,
             }
             bool matched = false;
             if (is_regex) {
+#ifdef _WIN32
+                mp_obj_t mm[3];
+                mp_load_method(win_rx, MP_QSTR_match, mm);
+                mm[2] = mp_obj_new_str_from_cstr(de->d_name);
+                matched = (mp_call_method_n_kw(1, 0, mm) != mp_const_none);
+#else
                 matched = (regexec(&rx, de->d_name, 0, NULL, 0) == 0);
+#endif
             } else {
-                matched = (fnmatch(seg, de->d_name, 0) == 0);
+                matched = mpsh_fnmatch(seg, de->d_name);
             }
             if (matched) {
                 mpsh_buf_t sub_fs, sub_disp;
@@ -2052,9 +2178,11 @@ static void glob_walk_segments(const char *dir_fs, const char *dir_disp,
         }
         closedir(d);
     }
+#ifndef _WIN32
     if (is_regex) {
         regfree(&rx);
     }
+#endif
 }
 
 static void walk_all_paths_for_mglob(const char *dir_fs, const char *dir_disp, bool dotglob, str_vec_t *all) {
@@ -2184,6 +2312,51 @@ mp_obj_t mpsh_glob_eval(const char *kind, const char *pattern) {
         if (all.len > 1) {
             qsort(all.items, all.len, sizeof(char *), cmp_cstr_ptr);
         }
+#ifdef _WIN32
+        mpsh_buf_t pat_b;
+        mpsh_buf_init(&pat_b);
+        size_t n_user_groups = 0;
+        for (size_t k = 0; pattern[k]; k++) {
+            if (pattern[k] == '\\' && pattern[k + 1]) { k++; continue; }
+            if (pattern[k] == '(') n_user_groups++;
+        }
+        mpsh_buf_printf(&pat_b, "^(%s)$", pattern);
+        mp_obj_t mod_args[1] = { MP_OBJ_NEW_QSTR(MP_QSTR_re) };
+        mp_obj_t re_mod = mp_builtin___import__(1, mod_args);
+        mp_obj_t comp_fn = mp_load_attr(re_mod, MP_QSTR_compile);
+        mp_obj_t win_rx = mp_call_function_1(comp_fn, mp_obj_new_str_from_cstr(pat_b.data ? pat_b.data : "^()$"));
+        mpsh_buf_free(&pat_b);
+        mp_obj_t list = mp_obj_new_list(0, NULL);
+        for (size_t i = 0; i < all.len; i++) {
+            mp_obj_t mm[3];
+            mp_load_method(win_rx, MP_QSTR_match, mm);
+            mm[2] = mp_obj_new_str_from_cstr(all.items[i]);
+            mp_obj_t mobj = mp_call_method_n_kw(1, 0, mm);
+            if (mobj != mp_const_none) {
+                if (n_user_groups == 0) {
+                    mp_obj_t s = mp_obj_new_str_from_cstr(all.items[i]);
+                    mp_obj_list_append(list, make_paths ? mpsh_path_from_str(s) : s);
+                } else if (n_user_groups == 1) {
+                    mp_obj_t gm[3];
+                    mp_load_method(mobj, MP_QSTR_group, gm);
+                    gm[2] = MP_OBJ_NEW_SMALL_INT(2);
+                    mp_obj_t s = mp_call_method_n_kw(1, 0, gm);
+                    mp_obj_list_append(list, (make_paths && s != mp_const_none) ? mpsh_path_from_str(s) : s);
+                } else {
+                    mp_obj_t *tup = m_new(mp_obj_t, n_user_groups);
+                    for (size_t g = 0; g < n_user_groups; g++) {
+                        mp_obj_t gm[3];
+                        mp_load_method(mobj, MP_QSTR_group, gm);
+                        gm[2] = MP_OBJ_NEW_SMALL_INT((mp_int_t)(g + 2));
+                        tup[g] = mp_call_method_n_kw(1, 0, gm);
+                    }
+                    mp_obj_list_append(list, mp_obj_new_tuple(n_user_groups, tup));
+                }
+            }
+        }
+        svec_free(&all);
+        return mpsh_xonsh_list_wrap(list);
+#else
         mpsh_buf_t ere;
         mpsh_buf_init(&ere);
         build_anchored_ere(pattern, &ere);
@@ -2226,6 +2399,7 @@ mp_obj_t mpsh_glob_eval(const char *kind, const char *pattern) {
         regfree(&rx);
         svec_free(&all);
         return mpsh_xonsh_list_wrap(list);
+#endif
     }
 
     str_vec_t vec = {0};

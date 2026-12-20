@@ -4,7 +4,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/ioctl.h>
 #include <unistd.h>
 
 #include "py/mpstate.h"
@@ -143,11 +142,7 @@ static void replace_buffer_range(size_t abs_start, size_t abs_end, const char *r
 
 /* Render multi-column candidate grid respecting terminal width */
 static void print_completion_grid(const mpsh_completions_t *comps) {
-    struct winsize ws;
-    size_t term_cols = 80;
-    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col >= 20) {
-        term_cols = ws.ws_col;
-    }
+    size_t term_cols = mpsh_get_term_cols();
 
     size_t max_show = comps->count;
     bool truncated = false;

@@ -6,6 +6,8 @@
 #include <stdint.h>
 #include <sys/types.h>
 
+#include "platform.h"
+
 #include "py/compile.h"
 #include "py/runtime.h"
 #include "py/builtin.h"

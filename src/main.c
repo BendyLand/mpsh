@@ -3,9 +3,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
-#include <pwd.h>
 #include <signal.h>
-#include <sys/ioctl.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -15,6 +13,8 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
+
+#include "mpsh.h"
 
 #include "py/compile.h"
 #include "py/runtime.h"
@@ -34,10 +34,10 @@
 #include "stack_size.h"
 #include "shared/readline/readline.h"
 
-#include "mpsh.h"
-
 bool mp_compile_only = false;
-static uint emit_opt = MP_EMIT_OPT_NONE;
+#if MICROPY_EMIT_NATIVE
+static unsigned int emit_opt = MP_EMIT_OPT_NONE;
+#endif
 static long heap_size = 8 * 1024 * 1024;
 
 static void stderr_print_strn(void *env, const char *str, size_t len) {
@@ -217,7 +217,7 @@ int mpsh_eval_chunk(const char *src, bool is_interactive, int *out_forced_exit) 
 
 static void mpsh_read_history(void) {
     readline_init0();
-    const char *home = getenv("HOME");
+    const char *home = mpsh_os_home();
     if (!home) {
         return;
     }
@@ -251,7 +251,7 @@ static void mpsh_read_history(void) {
 }
 
 static void mpsh_write_history(void) {
-    const char *home = getenv("HOME");
+    const char *home = mpsh_os_home();
     if (!home || MP_STATE_THREAD(gc_lock_depth) != 0) {
         return;
     }
@@ -313,15 +313,11 @@ char *mpsh_format_prompt(void) {
     char user_buf[128];
     const char *user = mpsh_env_get_cstr("USER", user_buf, sizeof(user_buf));
     if (!user) {
-        struct passwd *pw = getpwuid(getuid());
-        user = (pw && pw->pw_name) ? pw->pw_name : "user";
+        mpsh_os_username(user_buf, sizeof(user_buf));
+        user = user_buf;
     }
-    char host[128] = "host";
-    if (gethostname(host, sizeof(host) - 1) == 0) {
-        host[sizeof(host) - 1] = '\0';
-        char *dot = strchr(host, '.');
-        if (dot) *dot = '\0';
-    }
+    char host[128];
+    mpsh_os_hostname(host, sizeof(host));
 
     mpsh_buf_t pb;
     mpsh_buf_init(&pb);
@@ -378,11 +374,7 @@ static size_t visible_prompt_last_line_cols(const char *ps1) {
 /* Build a continuation prompt right-aligned to the exact column where `ps1` ends */
 static char *format_aligned_continuation_prompt(const char *ps1) {
     size_t cols = visible_prompt_last_line_cols(ps1);
-    struct winsize ws;
-    size_t term_cols = 80;
-    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col >= 20) {
-        term_cols = ws.ws_col;
-    }
+    size_t term_cols = mpsh_get_term_cols();
     if (cols > term_cols / 2) {
         cols = term_cols / 2;
     }
@@ -551,7 +543,7 @@ static int run_script_file(const char *filepath) {
 }
 
 static void maybe_load_rc_file(void) {
-    const char *home = getenv("HOME");
+    const char *home = mpsh_os_home();
     if (!home) return;
     const char *candidates[] = { ".mpshrc", ".mpshrc.xsh", NULL };
     char path[PATH_MAX];
@@ -656,11 +648,11 @@ MP_NOINLINE int main_(int argc, char **argv) {
     {
         mp_sys_path = mp_obj_new_list(0, NULL);
         mp_obj_list_append(mp_sys_path, MP_OBJ_NEW_QSTR(MP_QSTR_));
-        const char *home = getenv("HOME");
+        const char *home = mpsh_os_home();
         const char *path = getenv("MICROPYPATH");
         if (!path) path = MICROPY_PY_SYS_PATH_DEFAULT;
         while (*path) {
-            const char *end = strchr(path, ':');
+            const char *end = strchr(path, MPSH_PATH_SEP);
             size_t plen = end ? (size_t)(end - path) : strlen(path);
             if (plen >= 2 && path[0] == '~' && path[1] == '/' && home) {
                 vstr_t v;

@@ -5,7 +5,13 @@
 #define MICROPY_CONFIG_ROM_LEVEL (MICROPY_CONFIG_ROM_LEVEL_EXTRA_FEATURES)
 
 // Send KeyboardInterrupt directly from signal handler when executing Python
+#ifdef _WIN32
+#define MICROPY_ASYNC_KBD_INTR         (0)
+#define MICROPY_ENABLE_SCHEDULER       (1)
+#define MICROPY_PY_OS_STATVFS          (0)
+#else
 #define MICROPY_ASYNC_KBD_INTR         (1)
+#endif
 
 #ifndef MICROPY_DEBUG_PRINTERS
 #define MICROPY_DEBUG_PRINTERS         (1)
@@ -51,8 +57,12 @@
 #define MICROPY_PY_TIME_CUSTOM_SLEEP   (1)
 #define MICROPY_PY_TIME_INCLUDEFILE    "ports/unix/modtime.c"
 
+#ifdef _WIN32
+#define MICROPY_PY_SELECT                      (0)
+#else
 #define MICROPY_PY_SELECT_POSIX_OPTIMISATIONS (1)
 #define MICROPY_PY_SELECT_SELECT       (0)
+#endif
 
 #define MICROPY_PY_MACHINE             (0)
 #define MICROPY_VFS_ROM                (0)

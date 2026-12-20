@@ -3,7 +3,6 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
-#include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -11,13 +10,25 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <unistd.h>
+
+#ifndef _WIN32
+#include <poll.h>
 #include <sys/wait.h>
 #include <termios.h>
-#include <unistd.h>
+#endif
 
 #include "py/bc.h"
 #include "py/objfun.h"
 #include "mpsh.h"
+
+static inline int mpsh_pipe(int fds[2]) {
+#ifdef _WIN32
+    return _pipe(fds, 65536, _O_BINARY);
+#else
+    return pipe(fds);
+#endif
+}
 
 /* ==========================================================================
  * Interactive Job Control State & Job Table
@@ -37,7 +48,9 @@ typedef struct {
     job_state_t state;
     int exit_code;
     char *cmd;
+#ifndef _WIN32
     struct termios saved_tmodes;
+#endif
     bool has_tmodes;
 } mpsh_job_t;
 
@@ -46,8 +59,10 @@ typedef struct {
 static bool g_interactive_tty = false;
 static bool g_zoxide_enabled = false;
 static int g_tty_fd = STDIN_FILENO;
+#ifndef _WIN32
 static pid_t g_shell_pgid = 0;
 static struct termios g_shell_tmodes;
+#endif
 static mpsh_job_t g_jobs[MAX_JOBS];
 static int g_next_job_id = 1;
 
@@ -78,6 +93,11 @@ static char *dirstack_pop(void) {
 }
 
 void mpsh_restore_shell_signals(void) {
+#ifdef _WIN32
+    if (g_interactive_tty) {
+        signal(SIGINT, SIG_IGN);
+    }
+#else
     signal(SIGPIPE, SIG_IGN);
     if (g_interactive_tty) {
         signal(SIGINT, SIG_IGN);
@@ -86,8 +106,10 @@ void mpsh_restore_shell_signals(void) {
         signal(SIGTTIN, SIG_IGN);
         signal(SIGTTOU, SIG_IGN);
     }
+#endif
 }
 
+#ifndef _WIN32
 static void reset_child_signals(void) {
     signal(SIGINT, SIG_DFL);
     signal(SIGQUIT, SIG_DFL);
@@ -97,9 +119,30 @@ static void reset_child_signals(void) {
     signal(SIGCHLD, SIG_DFL);
     signal(SIGPIPE, SIG_DFL);
 }
+#endif
 
 void mpsh_jobs_init(bool interactive) {
     g_tty_fd = STDIN_FILENO;
+#ifdef _WIN32
+    g_interactive_tty = interactive && _isatty(g_tty_fd);
+    if (g_interactive_tty) {
+        HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+        if (hOut != INVALID_HANDLE_VALUE) {
+            DWORD cmode = 0;
+            if (GetConsoleMode(hOut, &cmode)) {
+                SetConsoleMode(hOut, cmode | 0x0004 /* ENABLE_VIRTUAL_TERMINAL_PROCESSING */);
+            }
+        }
+        HANDLE hErr = GetStdHandle(STD_ERROR_HANDLE);
+        if (hErr != INVALID_HANDLE_VALUE) {
+            DWORD cmode = 0;
+            if (GetConsoleMode(hErr, &cmode)) {
+                SetConsoleMode(hErr, cmode | 0x0004);
+            }
+        }
+        mpsh_restore_shell_signals();
+    }
+#else
     g_interactive_tty = interactive && isatty(g_tty_fd);
     if (g_interactive_tty) {
         /* Loop until we are in the foreground if launched as job-controlled shell */
@@ -118,6 +161,7 @@ void mpsh_jobs_init(bool interactive) {
     } else {
         signal(SIGPIPE, SIG_IGN);
     }
+#endif
 }
 
 static mpsh_job_t *job_add(pid_t pgid, pid_t last_pid, job_state_t state, const char *cmd) {
@@ -181,6 +225,28 @@ static void job_remove(mpsh_job_t *j) {
 }
 
 void mpsh_jobs_reap_background(bool notify) {
+#ifdef _WIN32
+    for (int i = 0; i < MAX_JOBS; i++) {
+        if (g_jobs[i].state != JOB_RUNNING) {
+            continue;
+        }
+        if (g_jobs[i].last_pid > 0) {
+            HANDLE hProc = (HANDLE)(intptr_t)g_jobs[i].last_pid;
+            if (WaitForSingleObject(hProc, 0) == WAIT_OBJECT_0) {
+                DWORD code = 0;
+                GetExitCodeProcess(hProc, &code);
+                CloseHandle(hProc);
+                g_jobs[i].exit_code = (int)code;
+                if (notify) {
+                    fprintf(stderr, "[%d]+  Done                    %s\n", g_jobs[i].id, g_jobs[i].cmd);
+                }
+                job_remove(&g_jobs[i]);
+            }
+        } else {
+            job_remove(&g_jobs[i]);
+        }
+    }
+#else
     for (int i = 0; i < MAX_JOBS; i++) {
         if (g_jobs[i].state != JOB_RUNNING && g_jobs[i].state != JOB_STOPPED) {
             continue;
@@ -213,6 +279,7 @@ void mpsh_jobs_reap_background(bool notify) {
             job_remove(&g_jobs[i]);
         }
     }
+#endif
 }
 
 /* ==========================================================================
@@ -295,6 +362,53 @@ void mpsh_set_zoxide_enabled(bool enabled) {
     g_zoxide_enabled = enabled;
 }
 
+#ifdef _WIN32
+static void jobs_win32_quote_arg(mpsh_buf_t *cmd, const char *arg) {
+    bool need_quotes = (arg[0] == '\0');
+    for (const char *p = arg; *p; p++) {
+        if (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\v' || *p == '"') {
+            need_quotes = true;
+            break;
+        }
+    }
+    if (!need_quotes) {
+        mpsh_buf_puts(cmd, arg);
+        return;
+    }
+    mpsh_buf_push(cmd, '"');
+    for (const char *p = arg; ; p++) {
+        size_t n_bs = 0;
+        while (*p == '\\') {
+            n_bs++;
+            p++;
+        }
+        if (*p == '\0') {
+            for (size_t k = 0; k < n_bs * 2; k++) mpsh_buf_push(cmd, '\\');
+            break;
+        } else if (*p == '"') {
+            for (size_t k = 0; k < n_bs * 2 + 1; k++) mpsh_buf_push(cmd, '\\');
+            mpsh_buf_push(cmd, '"');
+        } else {
+            for (size_t k = 0; k < n_bs; k++) mpsh_buf_push(cmd, '\\');
+            mpsh_buf_push(cmd, *p);
+        }
+    }
+    mpsh_buf_push(cmd, '"');
+}
+
+static char *jobs_win32_env_block(char **envp) {
+    mpsh_buf_t b;
+    mpsh_buf_init(&b);
+    if (envp) {
+        for (size_t i = 0; envp[i]; i++) {
+            mpsh_buf_append(&b, envp[i], strlen(envp[i]) + 1);
+        }
+    }
+    mpsh_buf_push(&b, '\0');
+    return b.data;
+}
+#endif
+
 void mpsh_notify_chdir(const char *new_pwd) {
     if (!g_zoxide_enabled || !new_pwd || !new_pwd[0]) {
         return;
@@ -304,6 +418,38 @@ void mpsh_notify_chdir(const char *new_pwd) {
         return;
     }
     char **child_envp = mpsh_env_build_envp(NULL, 0);
+#ifdef _WIN32
+    SECURITY_ATTRIBUTES sa = { sizeof(SECURITY_ATTRIBUTES), NULL, TRUE };
+    HANDLE hNull = CreateFileA("NUL", GENERIC_READ | GENERIC_WRITE,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, NULL);
+    mpsh_buf_t cmdline;
+    mpsh_buf_init(&cmdline);
+    jobs_win32_quote_arg(&cmdline, zoxide_bin);
+    mpsh_buf_puts(&cmdline, " add -- ");
+    jobs_win32_quote_arg(&cmdline, new_pwd);
+    char *env_block = jobs_win32_env_block(child_envp);
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&si, sizeof(si));
+    ZeroMemory(&pi, sizeof(pi));
+    si.cb = sizeof(si);
+    if (hNull != INVALID_HANDLE_VALUE) {
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdInput = hNull;
+        si.hStdOutput = hNull;
+        si.hStdError = hNull;
+    }
+    if (CreateProcessA(zoxide_bin, cmdline.data, NULL, NULL, TRUE, CREATE_NO_WINDOW,
+                       env_block, NULL, &si, &pi)) {
+        WaitForSingleObject(pi.hProcess, INFINITE);
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+    }
+    if (hNull != INVALID_HANDLE_VALUE) CloseHandle(hNull);
+    free(env_block);
+    mpsh_buf_free(&cmdline);
+    mpsh_env_free_envp(child_envp);
+#else
     pid_t pid = fork();
     if (pid == 0) {
         int devnull = open("/dev/null", O_RDWR);
@@ -322,6 +468,7 @@ void mpsh_notify_chdir(const char *new_pwd) {
         int status = 0;
         while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
     }
+#endif
 }
 
 /* Expand $VAR / ${VAR} and ~ in a string (used e.g. for $CDPATH entries and shell words) */
@@ -368,7 +515,7 @@ static int do_cd_target(const char *raw_target, bool push_old, bool print_new, i
     if (!raw_target || raw_target[0] == '\0') {
         const char *home = mpsh_env_get_cstr("HOME", scratch, sizeof(scratch));
         if (!home) {
-            home = getenv("HOME");
+            home = mpsh_os_home();
         }
         if (!home) {
             fd_printf(err_fd, "cd: HOME not set\n");
@@ -393,14 +540,19 @@ static int do_cd_target(const char *raw_target, bool push_old, bool print_new, i
     bool ok = (chdir(t) == 0);
 
     /* Try $CDPATH if relative and doesn't start with ./ or ../ */
-    if (!ok && t[0] != '/' && strncmp(t, "./", 2) != 0 && strncmp(t, "../", 3) != 0 &&
+    bool is_abs = (t[0] == '/')
+#ifdef _WIN32
+                  || (t[0] == '\\') || (isalpha((unsigned char)t[0]) && t[1] == ':')
+#endif
+                  ;
+    if (!ok && !is_abs && strncmp(t, "./", 2) != 0 && strncmp(t, "../", 3) != 0 &&
         strcmp(t, ".") != 0 && strcmp(t, "..") != 0) {
         mpsh_buf_t cdpath_val;
         mpsh_buf_init(&cdpath_val);
         if (mpsh_env_lookup_cstr("CDPATH", 6, &cdpath_val) && cdpath_val.len > 0) {
             const char *p = cdpath_val.data;
             while (*p) {
-                const char *sep = strchr(p, ':');
+                const char *sep = strchr(p, MPSH_PATH_SEP);
                 size_t elen = sep ? (size_t)(sep - p) : strlen(p);
                 char *entry = strndup(p, elen);
                 mpsh_buf_t exp_entry;
@@ -449,6 +601,7 @@ static int do_cd_target(const char *raw_target, bool push_old, bool print_new, i
     return 0;
 }
 
+#ifndef _WIN32
 static int wait_foreground_job(pid_t pgid, pid_t last_pid, const char *cmd_label, mpsh_job_t *existing_job) {
     int status = 0;
     int rc = 0;
@@ -502,6 +655,7 @@ static int wait_foreground_job(pid_t pgid, pid_t last_pid, const char *cmd_label
     }
     return rc;
 }
+#endif
 
 int mpsh_builtin_run(char **argv, size_t argc, int in_fd, int out_fd, int err_fd, bool in_child) {
     (void)in_fd;
@@ -595,6 +749,19 @@ int mpsh_builtin_run(char **argv, size_t argc, int in_fd, int out_fd, int err_fd
             return 1;
         }
         fd_printf(out_fd, "%s\n", j->cmd);
+#ifdef _WIN32
+        int rc = 0;
+        if (j->last_pid > 0) {
+            HANDLE hProc = (HANDLE)(intptr_t)j->last_pid;
+            WaitForSingleObject(hProc, INFINITE);
+            DWORD code = 0;
+            GetExitCodeProcess(hProc, &code);
+            CloseHandle(hProc);
+            rc = (int)code;
+        }
+        job_remove(j);
+        return rc;
+#else
         if (g_interactive_tty && j->has_tmodes) {
             tcsetattr(g_tty_fd, TCSADRAIN, &j->saved_tmodes);
         }
@@ -604,6 +771,7 @@ int mpsh_builtin_run(char **argv, size_t argc, int in_fd, int out_fd, int err_fd
             return 1;
         }
         return wait_foreground_job(j->pgid, j->last_pid, j->cmd, j);
+#endif
     }
 
     if (strcmp(cmd, "bg") == 0) {
@@ -618,10 +786,12 @@ int mpsh_builtin_run(char **argv, size_t argc, int in_fd, int out_fd, int err_fd
             return 1;
         }
         j->state = JOB_RUNNING;
+#ifndef _WIN32
         if (kill(-j->pgid, SIGCONT) < 0) {
             fd_printf(err_fd, "bg: SIGCONT: %s\n", strerror(errno));
             return 1;
         }
+#endif
         fd_printf(out_fd, "[%d]+ %s &\n", j->id, j->cmd);
         return 0;
     }
@@ -632,13 +802,13 @@ int mpsh_builtin_run(char **argv, size_t argc, int in_fd, int out_fd, int err_fd
             if (eq) {
                 char *k = strndup(argv[i], (size_t)(eq - argv[i]));
                 mpsh_env_set_cstr(k, eq + 1);
-                setenv(k, eq + 1, 1);
+                mpsh_setenv(k, eq + 1);
                 free(k);
             } else {
                 char val[PATH_MAX];
                 const char *v = mpsh_env_get_cstr(argv[i], val, sizeof(val));
                 if (v) {
-                    setenv(argv[i], v, 1);
+                    mpsh_setenv(argv[i], v);
                 }
             }
         }
@@ -648,7 +818,7 @@ int mpsh_builtin_run(char **argv, size_t argc, int in_fd, int out_fd, int err_fd
     if (strcmp(cmd, "unset") == 0) {
         for (size_t i = 1; i < argc; i++) {
             mpsh_env_unset_cstr(argv[i]);
-            unsetenv(argv[i]);
+            mpsh_unsetenv(argv[i]);
         }
         return 0;
     }
@@ -1185,6 +1355,439 @@ static mp_obj_t build_pipeline_args_obj(const mpsh_pipeline_t *pl) {
     return list;
 }
 
+#ifdef _WIN32
+static bool win32_has_cmd_script_ext(const char *path) {
+    size_t len = strlen(path);
+    if (len >= 4) {
+        const char *ext = path + len - 4;
+        if (_stricmp(ext, ".bat") == 0 || _stricmp(ext, ".cmd") == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool win32_apply_redirs_to_handles(const mpsh_stage_t *st,
+                                          HANDLE *hIn, HANDLE *hOut, HANDLE *hErr,
+                                          HANDLE *opened_handles, size_t *n_opened) {
+    SECURITY_ATTRIBUTES sa = { sizeof(SECURITY_ATTRIBUTES), NULL, TRUE };
+    for (size_t i = 0; i < st->n_redirs; i++) {
+        const mpsh_redir_t *r = &st->redirs[i];
+        HANDLE h = INVALID_HANDLE_VALUE;
+        switch (r->kind) {
+            case MPSH_REDIR_IN:
+                h = CreateFileA(r->target, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+                if (h == INVALID_HANDLE_VALUE) {
+                    fprintf(stderr, "mpsh: %s: cannot open file\n", r->target);
+                    return false;
+                }
+                opened_handles[(*n_opened)++] = h;
+                *hIn = h;
+                break;
+            case MPSH_REDIR_OUT_TRUNC:
+            case MPSH_REDIR_OUT_APPEND:
+                h = CreateFileA(r->target,
+                                r->kind == MPSH_REDIR_OUT_APPEND ? FILE_APPEND_DATA : GENERIC_WRITE,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                &sa,
+                                r->kind == MPSH_REDIR_OUT_APPEND ? OPEN_ALWAYS : CREATE_ALWAYS,
+                                FILE_ATTRIBUTE_NORMAL, NULL);
+                if (h == INVALID_HANDLE_VALUE) {
+                    fprintf(stderr, "mpsh: %s: cannot open file\n", r->target);
+                    return false;
+                }
+                opened_handles[(*n_opened)++] = h;
+                *hOut = h;
+                break;
+            case MPSH_REDIR_ERR_TRUNC:
+            case MPSH_REDIR_ERR_APPEND:
+                h = CreateFileA(r->target,
+                                r->kind == MPSH_REDIR_ERR_APPEND ? FILE_APPEND_DATA : GENERIC_WRITE,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                &sa,
+                                r->kind == MPSH_REDIR_ERR_APPEND ? OPEN_ALWAYS : CREATE_ALWAYS,
+                                FILE_ATTRIBUTE_NORMAL, NULL);
+                if (h == INVALID_HANDLE_VALUE) {
+                    fprintf(stderr, "mpsh: %s: cannot open file\n", r->target);
+                    return false;
+                }
+                opened_handles[(*n_opened)++] = h;
+                *hErr = h;
+                break;
+            case MPSH_REDIR_ALL_TRUNC:
+            case MPSH_REDIR_ALL_APPEND:
+                h = CreateFileA(r->target,
+                                r->kind == MPSH_REDIR_ALL_APPEND ? FILE_APPEND_DATA : GENERIC_WRITE,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                &sa,
+                                r->kind == MPSH_REDIR_ALL_APPEND ? OPEN_ALWAYS : CREATE_ALWAYS,
+                                FILE_ATTRIBUTE_NORMAL, NULL);
+                if (h == INVALID_HANDLE_VALUE) {
+                    fprintf(stderr, "mpsh: %s: cannot open file\n", r->target);
+                    return false;
+                }
+                opened_handles[(*n_opened)++] = h;
+                *hOut = h;
+                *hErr = h;
+                break;
+            case MPSH_REDIR_ERR_TO_OUT:
+                *hErr = *hOut;
+                break;
+            case MPSH_REDIR_OUT_TO_ERR:
+                *hOut = *hErr;
+                break;
+        }
+    }
+    return true;
+}
+
+static int win32_fd_from_dup_handle(HANDLE hSrc, int flags, int fallback_fd) {
+    if (hSrc == INVALID_HANDLE_VALUE || hSrc == NULL) {
+        return fallback_fd;
+    }
+    HANDLE hDup = INVALID_HANDLE_VALUE;
+    if (!DuplicateHandle(GetCurrentProcess(), hSrc, GetCurrentProcess(), &hDup,
+                         0, FALSE, DUPLICATE_SAME_ACCESS)) {
+        return fallback_fd;
+    }
+    int fd = _open_osfhandle((intptr_t)hDup, flags | _O_BINARY);
+    if (fd < 0) {
+        CloseHandle(hDup);
+        return fallback_fd;
+    }
+    return fd;
+}
+
+static int execute_pipeline_win32(mpsh_pipeline_t *pl, mpsh_subproc_mode_t mode,
+                                  bool pure_fastpath, bool cap_stdout, bool cap_stderr,
+                                  bool tee_to_term, bool nonblocking_obj,
+                                  mp_obj_t *out_pipeline_obj) {
+    SECURITY_ATTRIBUTES sa = { sizeof(SECURITY_ATTRIBUTES), NULL, TRUE };
+    HANDLE final_out_rd = INVALID_HANDLE_VALUE, final_out_wr = INVALID_HANDLE_VALUE;
+    HANDLE final_err_rd = INVALID_HANDLE_VALUE, final_err_wr = INVALID_HANDLE_VALUE;
+
+    if (cap_stdout) {
+        if (!CreatePipe(&final_out_rd, &final_out_wr, &sa, 65536)) {
+            return 1;
+        }
+        SetHandleInformation(final_out_rd, HANDLE_FLAG_INHERIT, 0);
+    }
+    if (cap_stderr) {
+        if (!CreatePipe(&final_err_rd, &final_err_wr, &sa, 65536)) {
+            if (final_out_rd != INVALID_HANDLE_VALUE) CloseHandle(final_out_rd);
+            if (final_out_wr != INVALID_HANDLE_VALUE) CloseHandle(final_out_wr);
+            return 1;
+        }
+        SetHandleInformation(final_err_rd, HANDLE_FLAG_INHERIT, 0);
+    }
+
+    HANDLE *proc_handles = calloc(pl->n_stages, sizeof(HANDLE));
+    size_t n_procs = 0;
+    HANDLE last_hProc = INVALID_HANDLE_VALUE;
+    DWORD last_dwPid = 0;
+    int last_inproc_rc = 0;
+    bool last_was_proc = false;
+    HANDLE prev_read_h = INVALID_HANDLE_VALUE;
+
+    HANDLE std_in = GetStdHandle(STD_INPUT_HANDLE);
+    HANDLE std_out = GetStdHandle(STD_OUTPUT_HANDLE);
+    HANDLE std_err = GetStdHandle(STD_ERROR_HANDLE);
+
+    for (size_t i = 0; i < pl->n_stages; i++) {
+        mpsh_stage_t *st = &pl->stages[i];
+        bool has_next = (i + 1 < pl->n_stages);
+        HANDLE stage_rd = INVALID_HANDLE_VALUE, stage_wr = INVALID_HANDLE_VALUE;
+        if (has_next) {
+            if (!CreatePipe(&stage_rd, &stage_wr, &sa, 65536)) {
+                break;
+            }
+            SetHandleInformation(stage_rd, HANDLE_FLAG_INHERIT, 0);
+        }
+
+        HANDLE stage_opened[36];
+        size_t n_opened = 0;
+
+        HANDLE hIn = (prev_read_h != INVALID_HANDLE_VALUE) ? prev_read_h : std_in;
+        if (mode == MPSH_SUBPROC_CAPTURE_OBJ && i == 0 && prev_read_h == INVALID_HANDLE_VALUE) {
+            HANDLE hNull = CreateFileA("NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                       &sa, OPEN_EXISTING, 0, NULL);
+            if (hNull != INVALID_HANDLE_VALUE) {
+                stage_opened[n_opened++] = hNull;
+                hIn = hNull;
+            }
+        }
+        HANDLE hOut = std_out;
+        HANDLE hErr = std_err;
+
+        if (has_next) {
+            if (st->pipe_stderr) {
+                hErr = stage_wr;
+            } else if (st->pipe_all) {
+                hOut = stage_wr;
+                hErr = stage_wr;
+            } else {
+                hOut = stage_wr;
+            }
+        } else if (final_out_wr != INVALID_HANDLE_VALUE) {
+            hOut = final_out_wr;
+        }
+        if (final_err_wr != INVALID_HANDLE_VALUE && hErr == std_err) {
+            hErr = final_err_wr;
+        }
+
+        if (!win32_apply_redirs_to_handles(st, &hIn, &hOut, &hErr, stage_opened, &n_opened)) {
+            last_inproc_rc = 1;
+            last_was_proc = false;
+        } else if (st->subshell_code != NULL || st->callable_alias != MP_OBJ_NULL ||
+                   (st->argc > 0 && mpsh_is_shell_builtin(st->argv[0], strlen(st->argv[0])))) {
+            /* Run in-process stage with temporary CRT descriptors backed by duplicated HANDLEs */
+            int in_fd = (hIn != std_in) ? win32_fd_from_dup_handle(hIn, _O_RDONLY, STDIN_FILENO) : STDIN_FILENO;
+            int out_fd = (hOut != std_out) ? win32_fd_from_dup_handle(hOut, _O_WRONLY, STDOUT_FILENO) : STDOUT_FILENO;
+            int err_fd = (hErr != std_err) ? win32_fd_from_dup_handle(hErr, _O_WRONLY, STDERR_FILENO) : STDERR_FILENO;
+
+            if (st->subshell_code != NULL) {
+                int saved_o = -1, saved_e = -1;
+                if (out_fd != STDOUT_FILENO) { fflush(stdout); saved_o = _dup(STDOUT_FILENO); _dup2(out_fd, STDOUT_FILENO); }
+                if (err_fd != STDERR_FILENO) { fflush(stderr); saved_e = _dup(STDERR_FILENO); _dup2(err_fd, STDERR_FILENO); }
+                int forced = 0;
+                last_inproc_rc = mpsh_eval_chunk(st->subshell_code, false, &forced);
+                fflush(stdout);
+                fflush(stderr);
+                if (saved_o >= 0) { _dup2(saved_o, STDOUT_FILENO); _close(saved_o); }
+                if (saved_e >= 0) { _dup2(saved_e, STDERR_FILENO); _close(saved_e); }
+            } else if (st->callable_alias != MP_OBJ_NULL) {
+                last_inproc_rc = run_callable_alias(st, in_fd, out_fd, err_fd, (i > 0) || (in_fd != STDIN_FILENO));
+            } else {
+                last_inproc_rc = mpsh_builtin_run(st->argv, st->argc, in_fd, out_fd, err_fd, false);
+            }
+            if (in_fd != STDIN_FILENO) _close(in_fd);
+            if (out_fd != STDOUT_FILENO) _close(out_fd);
+            if (err_fd != STDERR_FILENO) _close(err_fd);
+            last_was_proc = false;
+        } else if (st->argc == 0) {
+            last_inproc_rc = 0;
+            last_was_proc = false;
+        } else {
+            char **child_envp = mpsh_env_build_envp(st->env_overrides, st->n_env);
+            char *env_block = jobs_win32_env_block(child_envp);
+            mpsh_env_free_envp(child_envp);
+
+            char exec_path[PATH_MAX];
+            bool resolved_ok = mpsh_resolve_executable(st->argv[0], exec_path, sizeof(exec_path));
+            if (!resolved_ok) {
+                char msg[512];
+                int mn = snprintf(msg, sizeof(msg), "mpsh: %s: command not found\n", st->argv[0]);
+                if (mn > 0) {
+                    DWORD wr = 0;
+                    WriteFile(hErr, msg, (DWORD)mn, &wr, NULL);
+                }
+                free(env_block);
+                last_inproc_rc = 127;
+                last_was_proc = false;
+            } else {
+                mpsh_buf_t cmdline;
+                mpsh_buf_init(&cmdline);
+                const char *app_name = exec_path;
+                char comspec_buf[PATH_MAX];
+                if (win32_has_cmd_script_ext(exec_path)) {
+                    const char *cs = getenv("COMSPEC");
+                    snprintf(comspec_buf, sizeof(comspec_buf), "%s",
+                             (cs && cs[0]) ? cs : "C:\\Windows\\System32\\cmd.exe");
+                    app_name = comspec_buf;
+                    jobs_win32_quote_arg(&cmdline, app_name);
+                    mpsh_buf_puts(&cmdline, " /d /s /c \"");
+                    jobs_win32_quote_arg(&cmdline, exec_path);
+                    for (size_t a = 1; a < st->argc; a++) {
+                        mpsh_buf_push(&cmdline, ' ');
+                        jobs_win32_quote_arg(&cmdline, st->argv[a]);
+                    }
+                    mpsh_buf_push(&cmdline, '"');
+                } else {
+                    jobs_win32_quote_arg(&cmdline, exec_path);
+                    for (size_t a = 1; a < st->argc; a++) {
+                        mpsh_buf_push(&cmdline, ' ');
+                        jobs_win32_quote_arg(&cmdline, st->argv[a]);
+                    }
+                }
+
+                fflush(stdout);
+                fflush(stderr);
+                STARTUPINFOA si;
+                PROCESS_INFORMATION pi;
+                ZeroMemory(&si, sizeof(si));
+                ZeroMemory(&pi, sizeof(pi));
+                si.cb = sizeof(si);
+                si.dwFlags = STARTF_USESTDHANDLES;
+                si.hStdInput = hIn;
+                si.hStdOutput = hOut;
+                si.hStdError = hErr;
+
+                if (CreateProcessA(app_name, cmdline.data, NULL, NULL, TRUE, 0,
+                                   env_block, NULL, &si, &pi)) {
+                    CloseHandle(pi.hThread);
+                    proc_handles[n_procs++] = pi.hProcess;
+                    last_hProc = pi.hProcess;
+                    last_dwPid = pi.dwProcessId;
+                    last_was_proc = true;
+                } else {
+                    char msg[512];
+                    int mn = snprintf(msg, sizeof(msg), "mpsh: %s: failed to launch (err %lu)\n",
+                                      st->argv[0], (unsigned long)GetLastError());
+                    if (mn > 0) {
+                        DWORD wr = 0;
+                        WriteFile(hErr, msg, (DWORD)mn, &wr, NULL);
+                    }
+                    last_inproc_rc = 126;
+                    last_was_proc = false;
+                }
+                mpsh_buf_free(&cmdline);
+                free(env_block);
+            }
+        }
+
+        for (size_t k = 0; k < n_opened; k++) {
+            CloseHandle(stage_opened[k]);
+        }
+        if (prev_read_h != INVALID_HANDLE_VALUE) {
+            CloseHandle(prev_read_h);
+        }
+        if (has_next) {
+            CloseHandle(stage_wr);
+            prev_read_h = stage_rd;
+        } else {
+            prev_read_h = INVALID_HANDLE_VALUE;
+        }
+    }
+
+    if (prev_read_h != INVALID_HANDLE_VALUE) CloseHandle(prev_read_h);
+    if (final_out_wr != INVALID_HANDLE_VALUE) CloseHandle(final_out_wr);
+    if (final_err_wr != INVALID_HANDLE_VALUE) CloseHandle(final_err_wr);
+
+    if (nonblocking_obj && last_was_proc && last_hProc != INVALID_HANDLE_VALUE) {
+        for (size_t k = 0; k < n_procs; k++) {
+            if (proc_handles[k] != last_hProc) {
+                CloseHandle(proc_handles[k]);
+            }
+        }
+        free(proc_handles);
+        int out_fd = (final_out_rd != INVALID_HANDLE_VALUE)
+            ? _open_osfhandle((intptr_t)final_out_rd, _O_RDONLY | _O_BINARY) : -1;
+        int err_fd = (final_err_rd != INVALID_HANDLE_VALUE)
+            ? _open_osfhandle((intptr_t)final_err_rd, _O_RDONLY | _O_BINARY) : -1;
+        if (out_fd < 0 && final_out_rd != INVALID_HANDLE_VALUE) CloseHandle(final_out_rd);
+        if (err_fd < 0 && final_err_rd != INVALID_HANDLE_VALUE) CloseHandle(final_err_rd);
+        if (out_pipeline_obj) {
+            *out_pipeline_obj = mpsh_cmd_pipeline_new(
+                (pid_t)last_dwPid, (pid_t)(intptr_t)last_hProc, out_fd, err_fd,
+                false, 0, NULL, 0, NULL, 0,
+                build_pipeline_args_obj(pl), true);
+        }
+        return 0;
+    }
+
+    if (pl->background && last_was_proc && last_hProc != INVALID_HANDLE_VALUE) {
+        if (final_out_rd != INVALID_HANDLE_VALUE) CloseHandle(final_out_rd);
+        if (final_err_rd != INVALID_HANDLE_VALUE) CloseHandle(final_err_rd);
+        for (size_t k = 0; k < n_procs; k++) {
+            if (proc_handles[k] != last_hProc) {
+                CloseHandle(proc_handles[k]);
+            }
+        }
+        free(proc_handles);
+        mpsh_buf_t lbl;
+        mpsh_buf_init(&lbl);
+        format_pipeline_label(pl, &lbl);
+        mpsh_job_t *j = job_add((pid_t)last_dwPid, (pid_t)(intptr_t)last_hProc,
+                                JOB_RUNNING, lbl.data ? lbl.data : "");
+        if (g_interactive_tty) {
+            fprintf(stderr, "[%d] %lu\n", j->id, (unsigned long)last_dwPid);
+        }
+        mpsh_buf_free(&lbl);
+        if (!pure_fastpath && out_pipeline_obj) {
+            *out_pipeline_obj = mpsh_cmd_pipeline_new(
+                (pid_t)last_dwPid, 0, -1, -1, true, 0, NULL, 0, NULL, 0,
+                build_pipeline_args_obj(pl), false);
+        }
+        return 0;
+    }
+
+    mpsh_buf_t obuf, ebuf;
+    mpsh_buf_init(&obuf);
+    mpsh_buf_init(&ebuf);
+    bool open_o = (final_out_rd != INVALID_HANDLE_VALUE);
+    bool open_e = (final_err_rd != INVALID_HANDLE_VALUE);
+    char tmp[4096];
+    while (open_o || open_e) {
+        bool progressed = false;
+        if (open_o) {
+            DWORD avail = 0;
+            if (!PeekNamedPipe(final_out_rd, NULL, 0, NULL, &avail, NULL)) {
+                open_o = false;
+            } else if (avail > 0) {
+                DWORD nr = 0;
+                if (ReadFile(final_out_rd, tmp, avail < sizeof(tmp) ? avail : sizeof(tmp), &nr, NULL) && nr > 0) {
+                    mpsh_buf_append(&obuf, tmp, nr);
+                    if (tee_to_term) {
+                        ssize_t w = write(STDOUT_FILENO, tmp, nr);
+                        (void)w;
+                    }
+                    progressed = true;
+                } else {
+                    open_o = false;
+                }
+            }
+        }
+        if (open_e) {
+            DWORD avail = 0;
+            if (!PeekNamedPipe(final_err_rd, NULL, 0, NULL, &avail, NULL)) {
+                open_e = false;
+            } else if (avail > 0) {
+                DWORD nr = 0;
+                if (ReadFile(final_err_rd, tmp, avail < sizeof(tmp) ? avail : sizeof(tmp), &nr, NULL) && nr > 0) {
+                    mpsh_buf_append(&ebuf, tmp, nr);
+                    if (tee_to_term) {
+                        ssize_t w = write(STDERR_FILENO, tmp, nr);
+                        (void)w;
+                    }
+                    progressed = true;
+                } else {
+                    open_e = false;
+                }
+            }
+        }
+        if (!progressed && (open_o || open_e)) {
+            Sleep(5);
+        }
+    }
+    if (final_out_rd != INVALID_HANDLE_VALUE) CloseHandle(final_out_rd);
+    if (final_err_rd != INVALID_HANDLE_VALUE) CloseHandle(final_err_rd);
+
+    int rc = last_inproc_rc;
+    for (size_t k = 0; k < n_procs; k++) {
+        WaitForSingleObject(proc_handles[k], INFINITE);
+        if (last_was_proc && proc_handles[k] == last_hProc) {
+            DWORD code = 0;
+            if (GetExitCodeProcess(proc_handles[k], &code)) {
+                rc = (int)code;
+            }
+        }
+        CloseHandle(proc_handles[k]);
+    }
+    free(proc_handles);
+
+    if (!pure_fastpath && out_pipeline_obj) {
+        *out_pipeline_obj = mpsh_cmd_pipeline_new(
+            (pid_t)last_dwPid, 0, -1, -1, true, rc,
+            obuf.data, obuf.len, ebuf.data, ebuf.len,
+            build_pipeline_args_obj(pl), cap_stdout);
+    }
+    mpsh_buf_free(&obuf);
+    mpsh_buf_free(&ebuf);
+    return rc;
+}
+#endif
+
 /* Execute a single pipeline and return a CommandPipeline (or NULL when pure_fastpath=true) */
 static int execute_pipeline(mpsh_pipeline_t *pl, mpsh_subproc_mode_t mode,
                             bool pure_fastpath, mp_obj_t *out_pipeline_obj) {
@@ -1228,12 +1831,12 @@ static int execute_pipeline(mpsh_pipeline_t *pl, mpsh_subproc_mode_t mode,
             int cap_out_pipe[2] = {-1, -1};
             int cap_err_pipe[2] = {-1, -1};
             if (cap_stdout) {
-                if (pipe(cap_out_pipe) == 0) {
+                if (mpsh_pipe(cap_out_pipe) == 0) {
                     out_fd = cap_out_pipe[1];
                 }
             }
             if (cap_stderr) {
-                if (pipe(cap_err_pipe) == 0) {
+                if (mpsh_pipe(cap_err_pipe) == 0) {
                     err_fd = cap_err_pipe[1];
                 }
             }
@@ -1291,6 +1894,10 @@ static int execute_pipeline(mpsh_pipeline_t *pl, mpsh_subproc_mode_t mode,
         }
     }
 
+#ifdef _WIN32
+    return execute_pipeline_win32(pl, mode, pure_fastpath, cap_stdout, cap_stderr,
+                                  tee_to_term, nonblocking_obj, out_pipeline_obj);
+#else
     /* Multi-stage pipeline or external POSIX process spawning */
     int final_out_pipe[2] = {-1, -1};
     int final_err_pipe[2] = {-1, -1};
@@ -1668,6 +2275,7 @@ static int execute_pipeline(mpsh_pipeline_t *pl, mpsh_subproc_mode_t mode,
     mpsh_buf_free(&obuf);
     mpsh_buf_free(&ebuf);
     return rc;
+#endif
 }
 
 static void maybe_raise_subproc_error(int rc, mpsh_subproc_mode_t mode) {

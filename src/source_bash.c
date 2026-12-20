@@ -3,18 +3,35 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
-#include <poll.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
+#ifndef _WIN32
+#include <poll.h>
+#include <sys/wait.h>
+#endif
+
 #include "mpsh.h"
+
+static void sb_dprintf(int fd, const char *fmt, ...) {
+    char buf[2048];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (n > 0) {
+        size_t wn = (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1;
+        ssize_t r = write(fd, buf, wn);
+        (void)r;
+    }
+}
 
 /* ==========================================================================
  * BashCallable MicroPython Object (wraps imported Bash functions & complex aliases)
@@ -62,17 +79,210 @@ static bool is_path_like_key(const char *k, size_t klen) {
                           memcmp(k + klen - 4, "DIRS", 4) == 0));
 }
 
-static void resolve_bash_binary(char *out_path, size_t out_sz) {
+static bool resolve_bash_binary(char *out_path, size_t out_sz) {
     if (mpsh_resolve_executable("bash", out_path, out_sz)) {
-        return;
+        return true;
     }
+#ifdef _WIN32
+    static const char *const win_candidates[] = {
+        "C:/Program Files/Git/bin/bash.exe",
+        "C:/Program Files/Git/usr/bin/bash.exe",
+        "C:/msys64/usr/bin/bash.exe",
+        NULL
+    };
+    for (size_t i = 0; win_candidates[i]; i++) {
+        struct stat st;
+        if (stat(win_candidates[i], &st) == 0 && !S_ISDIR(st.st_mode)) {
+            snprintf(out_path, out_sz, "%s", win_candidates[i]);
+            return true;
+        }
+    }
+    out_path[0] = '\0';
+    return false;
+#else
     if (access("/bin/bash", X_OK) == 0) {
         snprintf(out_path, out_sz, "/bin/bash");
-        return;
+        return true;
     }
-    snprintf(out_path, out_sz, "/usr/bin/bash");
+    if (access("/usr/bin/bash", X_OK) == 0) {
+        snprintf(out_path, out_sz, "/usr/bin/bash");
+        return true;
+    }
+    snprintf(out_path, out_sz, "/bin/bash");
+    return true;
+#endif
 }
 
+#ifdef _WIN32
+static void win32_append_quoted_arg(mpsh_buf_t *cmd, const char *arg) {
+    bool need_quotes = (arg[0] == '\0');
+    for (const char *p = arg; *p; p++) {
+        if (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\v' || *p == '"') {
+            need_quotes = true;
+            break;
+        }
+    }
+    if (!need_quotes) {
+        mpsh_buf_puts(cmd, arg);
+        return;
+    }
+    mpsh_buf_push(cmd, '"');
+    for (const char *p = arg; ; p++) {
+        size_t n_bs = 0;
+        while (*p == '\\') {
+            n_bs++;
+            p++;
+        }
+        if (*p == '\0') {
+            for (size_t k = 0; k < n_bs * 2; k++) mpsh_buf_push(cmd, '\\');
+            break;
+        } else if (*p == '"') {
+            for (size_t k = 0; k < n_bs * 2 + 1; k++) mpsh_buf_push(cmd, '\\');
+            mpsh_buf_push(cmd, '"');
+        } else {
+            for (size_t k = 0; k < n_bs; k++) mpsh_buf_push(cmd, '\\');
+            mpsh_buf_push(cmd, *p);
+        }
+    }
+    mpsh_buf_push(cmd, '"');
+}
+
+static char *win32_build_env_block(char **envp) {
+    mpsh_buf_t b;
+    mpsh_buf_init(&b);
+    if (envp) {
+        for (size_t i = 0; envp[i]; i++) {
+            mpsh_buf_append(&b, envp[i], strlen(envp[i]) + 1);
+        }
+    }
+    mpsh_buf_push(&b, '\0');
+    return b.data;
+}
+
+static bool win32_run_bash(const char *bash_bin, char **bargv, char **envp,
+                           const char *stdin_data, size_t stdin_len, bool has_stdin_data,
+                           bool capture_stdio, mpsh_buf_t *out_buf, mpsh_buf_t *err_buf,
+                           int *out_rc) {
+    SECURITY_ATTRIBUTES sa = { sizeof(SECURITY_ATTRIBUTES), NULL, TRUE };
+    HANDLE hInRd = INVALID_HANDLE_VALUE, hInWr = INVALID_HANDLE_VALUE;
+    HANDLE hOutRd = INVALID_HANDLE_VALUE, hOutWr = INVALID_HANDLE_VALUE;
+    HANDLE hErrRd = INVALID_HANDLE_VALUE, hErrWr = INVALID_HANDLE_VALUE;
+    HANDLE hNullIn = INVALID_HANDLE_VALUE;
+
+    if (has_stdin_data) {
+        if (!CreatePipe(&hInRd, &hInWr, &sa, 0)) return false;
+        SetHandleInformation(hInWr, HANDLE_FLAG_INHERIT, 0);
+    } else if (capture_stdio) {
+        hNullIn = CreateFileA("NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, NULL);
+    }
+    if (capture_stdio) {
+        if (!CreatePipe(&hOutRd, &hOutWr, &sa, 0) || !CreatePipe(&hErrRd, &hErrWr, &sa, 0)) {
+            if (hInRd != INVALID_HANDLE_VALUE) CloseHandle(hInRd);
+            if (hInWr != INVALID_HANDLE_VALUE) CloseHandle(hInWr);
+            if (hNullIn != INVALID_HANDLE_VALUE) CloseHandle(hNullIn);
+            if (hOutRd != INVALID_HANDLE_VALUE) CloseHandle(hOutRd);
+            if (hOutWr != INVALID_HANDLE_VALUE) CloseHandle(hOutWr);
+            return false;
+        }
+        SetHandleInformation(hOutRd, HANDLE_FLAG_INHERIT, 0);
+        SetHandleInformation(hErrRd, HANDLE_FLAG_INHERIT, 0);
+    }
+
+    mpsh_buf_t cmdline;
+    mpsh_buf_init(&cmdline);
+    for (size_t i = 0; bargv[i]; i++) {
+        if (i > 0) mpsh_buf_push(&cmdline, ' ');
+        win32_append_quoted_arg(&cmdline, bargv[i]);
+    }
+    char *env_block = win32_build_env_block(envp);
+
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&si, sizeof(si));
+    ZeroMemory(&pi, sizeof(pi));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = has_stdin_data ? hInRd : (capture_stdio ? hNullIn : GetStdHandle(STD_INPUT_HANDLE));
+    si.hStdOutput = capture_stdio ? hOutWr : GetStdHandle(STD_OUTPUT_HANDLE);
+    si.hStdError = capture_stdio ? hErrWr : GetStdHandle(STD_ERROR_HANDLE);
+
+    BOOL ok = CreateProcessA(bash_bin, cmdline.data, NULL, NULL, TRUE, 0, env_block, NULL, &si, &pi);
+    mpsh_buf_free(&cmdline);
+    free(env_block);
+
+    if (hInRd != INVALID_HANDLE_VALUE) CloseHandle(hInRd);
+    if (hNullIn != INVALID_HANDLE_VALUE) CloseHandle(hNullIn);
+    if (hOutWr != INVALID_HANDLE_VALUE) CloseHandle(hOutWr);
+    if (hErrWr != INVALID_HANDLE_VALUE) CloseHandle(hErrWr);
+
+    if (!ok) {
+        if (hInWr != INVALID_HANDLE_VALUE) CloseHandle(hInWr);
+        if (hOutRd != INVALID_HANDLE_VALUE) CloseHandle(hOutRd);
+        if (hErrRd != INVALID_HANDLE_VALUE) CloseHandle(hErrRd);
+        return false;
+    }
+
+    if (hInWr != INVALID_HANDLE_VALUE) {
+        size_t off = 0;
+        while (off < stdin_len) {
+            DWORD chunk = (stdin_len - off) > 65536 ? 65536 : (DWORD)(stdin_len - off);
+            DWORD written = 0;
+            if (!WriteFile(hInWr, stdin_data + off, chunk, &written, NULL) || written == 0) break;
+            off += written;
+        }
+        CloseHandle(hInWr);
+    }
+
+    if (capture_stdio) {
+        bool open_o = true, open_e = true;
+        char tmp[4096];
+        while (open_o || open_e) {
+            bool progressed = false;
+            if (open_o) {
+                DWORD avail = 0;
+                if (!PeekNamedPipe(hOutRd, NULL, 0, NULL, &avail, NULL)) {
+                    open_o = false;
+                } else if (avail > 0) {
+                    DWORD nr = 0;
+                    if (ReadFile(hOutRd, tmp, avail < sizeof(tmp) ? avail : sizeof(tmp), &nr, NULL) && nr > 0) {
+                        if (out_buf) mpsh_buf_append(out_buf, tmp, nr);
+                        progressed = true;
+                    } else {
+                        open_o = false;
+                    }
+                }
+            }
+            if (open_e) {
+                DWORD avail = 0;
+                if (!PeekNamedPipe(hErrRd, NULL, 0, NULL, &avail, NULL)) {
+                    open_e = false;
+                } else if (avail > 0) {
+                    DWORD nr = 0;
+                    if (ReadFile(hErrRd, tmp, avail < sizeof(tmp) ? avail : sizeof(tmp), &nr, NULL) && nr > 0) {
+                        if (err_buf) mpsh_buf_append(err_buf, tmp, nr);
+                        progressed = true;
+                    } else {
+                        open_e = false;
+                    }
+                }
+            }
+            if (!progressed && (open_o || open_e)) {
+                Sleep(5);
+            }
+        }
+        CloseHandle(hOutRd);
+        CloseHandle(hErrRd);
+    }
+
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD code = 0;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    if (out_rc) *out_rc = (int)code;
+    return true;
+}
+#else
 /* Read all bytes from two fds concurrently until both hit EOF */
 static void drain_two_fds(int fd1, mpsh_buf_t *b1, int fd2, mpsh_buf_t *b2) {
     bool open1 = (fd1 >= 0);
@@ -114,6 +324,7 @@ static void drain_two_fds(int fd1, mpsh_buf_t *b1, int fd2, mpsh_buf_t *b2) {
         }
     }
 }
+#endif
 
 /* Sync PWD and any exported/unset env deltas emitted on sync_pipe back into mpsh! */
 static void apply_post_call_sync(char **pre_envp, const char *sync_data, size_t sync_len) {
@@ -208,18 +419,9 @@ static mp_obj_t bash_callable_call(mp_obj_t self_in, size_t n_args, size_t n_kw,
     size_t stdin_len = 0;
     const char *stdin_data = has_piped_str_stdin ? mp_obj_str_get_data(args[1], &stdin_len) : NULL;
 
-    int in_pipe[2] = {-1, -1};
-    if (has_piped_str_stdin && pipe(in_pipe) < 0) {
-        mp_raise_OSError(errno);
-    }
-
-    int sync_pipe[2] = {-1, -1};
-    if (pipe(sync_pipe) < 0) {
-        if (in_pipe[0] >= 0) {
-            close(in_pipe[0]);
-            close(in_pipe[1]);
-        }
-        mp_raise_OSError(errno);
+    char bash_bin[PATH_MAX];
+    if (!resolve_bash_binary(bash_bin, sizeof(bash_bin))) {
+        mp_raise_msg(&mp_type_RuntimeError, MP_ERROR_TEXT("bash executable not found"));
     }
 
     /* Build wrapper script */
@@ -248,6 +450,87 @@ static mp_obj_t bash_callable_call(mp_obj_t self_in, size_t n_args, size_t n_kw,
             mpsh_buf_printf(&script, "%s\n", mp_obj_str_get_str(self->cmd_or_funcs));
         }
     }
+
+#ifdef _WIN32
+    mpsh_buf_puts(&script,
+        "__mpsh_rc=$?\n"
+        "if [ -n \"$__MPSH_SYNC_FILE\" ]; then\n"
+        "  printf '%s\\0' \"$PWD\" >\"$__MPSH_SYNC_FILE\" 2>/dev/null\n"
+        "  env -0 >>\"$__MPSH_SYNC_FILE\" 2>/dev/null\n"
+        "fi\n"
+        "exit $__mpsh_rc\n");
+
+    char tmp_dir[MAX_PATH];
+    DWORD tlen = GetTempPathA(sizeof(tmp_dir), tmp_dir);
+    if (tlen == 0 || tlen >= sizeof(tmp_dir)) snprintf(tmp_dir, sizeof(tmp_dir), ".");
+    char sync_file[PATH_MAX];
+    snprintf(sync_file, sizeof(sync_file), "%smpsh_sync_%lu_%lu.tmp",
+             tmp_dir, (unsigned long)GetCurrentProcessId(), (unsigned long)GetTickCount());
+    for (char *p = sync_file; *p; p++) {
+        if (*p == '\\') *p = '/';
+    }
+
+    mpsh_env_kv_t sync_kv = { .key = "__MPSH_SYNC_FILE", .val = sync_file };
+    char **child_envp = mpsh_env_build_envp(&sync_kv, 1);
+
+    char **bargv = calloc(call_argc + 7, sizeof(char *));
+    bargv[0] = bash_bin;
+    bargv[1] = "--norc";
+    bargv[2] = "--noprofile";
+    bargv[3] = "-c";
+    bargv[4] = script.data;
+    bargv[5] = (char *)mp_obj_str_get_str(self->name);
+    for (size_t i = 0; i < call_argc; i++) {
+        bargv[6 + i] = (char *)mp_obj_str_get_str(call_items[i]);
+    }
+    bargv[6 + call_argc] = NULL;
+
+    fflush(stdout);
+    fflush(stderr);
+    int rc = 1;
+    bool ok = win32_run_bash(bash_bin, bargv, child_envp, stdin_data, stdin_len, has_piped_str_stdin,
+                             false, NULL, NULL, &rc);
+    free(bargv);
+    mpsh_buf_free(&script);
+    if (!ok) {
+        mpsh_env_free_envp(child_envp);
+        unlink(sync_file);
+        mp_raise_OSError(ENOENT);
+    }
+
+    mpsh_buf_t sync_buf;
+    mpsh_buf_init(&sync_buf);
+    FILE *sf = fopen(sync_file, "rb");
+    if (sf) {
+        char tmp[4096];
+        size_t nr;
+        while ((nr = fread(tmp, 1, sizeof(tmp), sf)) > 0) {
+            mpsh_buf_append(&sync_buf, tmp, nr);
+        }
+        fclose(sf);
+    }
+    unlink(sync_file);
+    apply_post_call_sync(child_envp, sync_buf.data, sync_buf.len);
+    mpsh_buf_free(&sync_buf);
+    mpsh_env_free_envp(child_envp);
+    return MP_OBJ_NEW_SMALL_INT(rc);
+#else
+    int in_pipe[2] = {-1, -1};
+    if (has_piped_str_stdin && pipe(in_pipe) < 0) {
+        mpsh_buf_free(&script);
+        mp_raise_OSError(errno);
+    }
+
+    int sync_pipe[2] = {-1, -1};
+    if (pipe(sync_pipe) < 0) {
+        if (in_pipe[0] >= 0) {
+            close(in_pipe[0]);
+            close(in_pipe[1]);
+        }
+        mpsh_buf_free(&script);
+        mp_raise_OSError(errno);
+    }
+
     mpsh_buf_puts(&script,
         "__mpsh_rc=$?\n"
         "if [ -n \"$__MPSH_SYNC_FD\" ]; then\n"
@@ -260,9 +543,6 @@ static mp_obj_t bash_callable_call(mp_obj_t self_in, size_t n_args, size_t n_kw,
     snprintf(fd_str, sizeof(fd_str), "%d", sync_pipe[1]);
     mpsh_env_kv_t sync_kv = { .key = "__MPSH_SYNC_FD", .val = fd_str };
     char **child_envp = mpsh_env_build_envp(&sync_kv, 1);
-
-    char bash_bin[PATH_MAX];
-    resolve_bash_binary(bash_bin, sizeof(bash_bin));
 
     /* argv: [bash, --norc, --noprofile, -c, script, bash_name, arg1, arg2, ..., NULL] */
     char **bargv = calloc(call_argc + 7, sizeof(char *));
@@ -356,6 +636,7 @@ static mp_obj_t bash_callable_call(mp_obj_t self_in, size_t n_args, size_t n_kw,
     mpsh_buf_free(&sync_buf);
     mpsh_env_free_envp(child_envp);
     return MP_OBJ_NEW_SMALL_INT(rc);
+#endif
 }
 
 static MP_DEFINE_CONST_OBJ_TYPE(
@@ -456,8 +737,7 @@ static void snapshot_add_watched_file(bash_snapshot_t *sn, const char *raw_path)
     }
     sn->files = realloc(sn->files, (sn->n_files + 1) * sizeof(watched_file_t));
     sn->files[sn->n_files].path = rp;
-    sn->files[sn->n_files].mtime_sec = (int64_t)st.st_mtim.tv_sec;
-    sn->files[sn->n_files].mtime_nsec = (int64_t)st.st_mtim.tv_nsec;
+    mpsh_stat_mtime(&st, &sn->files[sn->n_files].mtime_sec, &sn->files[sn->n_files].mtime_nsec);
     sn->files[sn->n_files].size = (int64_t)st.st_size;
     sn->n_files++;
 }
@@ -539,7 +819,7 @@ static bool get_cache_filepath(const char *canonical_target, bool create_dirs, c
         char home_buf[PATH_MAX];
         const char *home = mpsh_env_get_cstr("HOME", home_buf, sizeof(home_buf));
         if (!home || !home[0]) {
-            home = getenv("HOME");
+            home = mpsh_os_home();
         }
         if (!home || !home[0]) {
             return false;
@@ -547,12 +827,12 @@ static bool get_cache_filepath(const char *canonical_target, bool create_dirs, c
         if (create_dirs) {
             char dot_cache[PATH_MAX];
             snprintf(dot_cache, sizeof(dot_cache), "%s/.cache", home);
-            mkdir(dot_cache, 0700);
+            mpsh_mkdir(dot_cache);
         }
         snprintf(base_dir, sizeof(base_dir), "%s/.cache/mpsh", home);
     }
     if (create_dirs) {
-        mkdir(base_dir, 0700);
+        mpsh_mkdir(base_dir);
     }
     uint64_t hash = fnv1a_64(canonical_target);
     char hex[17];
@@ -682,9 +962,15 @@ static bool load_snapshot_cache_if_fresh(const char *canonical_target, bash_snap
         }
         /* Validate stat() mtime + size in ~1us per watched file! */
         struct stat st;
-        if (stat(sn->files[i].path, &st) != 0 ||
-            (int64_t)st.st_mtim.tv_sec != sn->files[i].mtime_sec ||
-            (int64_t)st.st_mtim.tv_nsec != sn->files[i].mtime_nsec ||
+        int64_t cur_sec = 0, cur_nsec = 0;
+        if (stat(sn->files[i].path, &st) != 0) {
+            fclose(f);
+            snapshot_free(sn);
+            return false;
+        }
+        mpsh_stat_mtime(&st, &cur_sec, &cur_nsec);
+        if (cur_sec != sn->files[i].mtime_sec ||
+            cur_nsec != sn->files[i].mtime_nsec ||
             (int64_t)st.st_size != sn->files[i].size) {
             fclose(f);
             snapshot_free(sn);
@@ -987,16 +1273,13 @@ static bool extract_snapshot_from_bash(const char *canonical_target,
     };
     char **child_envp = mpsh_env_build_envp(kvs, 2);
 
-    int out_pipe[2] = {-1, -1};
-    int err_pipe[2] = {-1, -1};
-    if (pipe(out_pipe) < 0 || pipe(err_pipe) < 0) {
-        if (out_pipe[0] >= 0) { close(out_pipe[0]); close(out_pipe[1]); }
+    char bash_bin[PATH_MAX];
+    if (!resolve_bash_binary(bash_bin, sizeof(bash_bin))) {
+        sb_dprintf(err_fd, "source-bash: bash executable not found on PATH\n");
         mpsh_env_free_envp(child_envp);
+        snapshot_free(sn);
         return false;
     }
-
-    char bash_bin[PATH_MAX];
-    resolve_bash_binary(bash_bin, sizeof(bash_bin));
 
     char **bargv = calloc(n_extra_args + 8, sizeof(char *));
     bargv[0] = bash_bin;
@@ -1011,12 +1294,39 @@ static bool extract_snapshot_from_bash(const char *canonical_target,
     }
     bargv[7 + n_extra_args] = NULL;
 
+    mpsh_buf_t obuf, ebuf;
+    mpsh_buf_init(&obuf);
+    mpsh_buf_init(&ebuf);
+
+#ifdef _WIN32
+    int status = 0;
+    bool ran = win32_run_bash(bash_bin, bargv, child_envp, NULL, 0, false, true, &obuf, &ebuf, &status);
+    free(bargv);
+    if (!ran) {
+        mpsh_buf_free(&obuf);
+        mpsh_buf_free(&ebuf);
+        mpsh_env_free_envp(child_envp);
+        snapshot_free(sn);
+        return false;
+    }
+#else
+    int out_pipe[2] = {-1, -1};
+    int err_pipe[2] = {-1, -1};
+    if (pipe(out_pipe) < 0 || pipe(err_pipe) < 0) {
+        if (out_pipe[0] >= 0) { close(out_pipe[0]); close(out_pipe[1]); }
+        free(bargv);
+        mpsh_env_free_envp(child_envp);
+        snapshot_free(sn);
+        return false;
+    }
+
     pid_t pid = fork();
     if (pid < 0) {
         free(bargv);
         mpsh_env_free_envp(child_envp);
         close(out_pipe[0]); close(out_pipe[1]);
         close(err_pipe[0]); close(err_pipe[1]);
+        snapshot_free(sn);
         return false;
     }
 
@@ -1042,13 +1352,11 @@ static bool extract_snapshot_from_bash(const char *canonical_target,
     close(out_pipe[1]);
     close(err_pipe[1]);
 
-    mpsh_buf_t obuf, ebuf;
-    mpsh_buf_init(&obuf);
-    mpsh_buf_init(&ebuf);
     drain_two_fds(out_pipe[0], &obuf, err_pipe[0], &ebuf);
 
     int status = 0;
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+#endif
 
     /* Filter out bash -i's non-TTY job-control startup lines from stderr; forward genuine script errors */
     if (ebuf.data && ebuf.len > 0 && !suppress_output) {
@@ -1378,7 +1686,7 @@ int mpsh_source_bash_cmd(char **argv, size_t argc, int out_fd, int err_fd) {
                 (void)w;
                 return 0;
             } else {
-                dprintf(err_fd, "source-bash: unknown option '%s'\n", a);
+                sb_dprintf(err_fd, "source-bash: unknown option '%s'\n", a);
                 return 2;
             }
         } else {
@@ -1398,8 +1706,8 @@ int mpsh_source_bash_cmd(char **argv, size_t argc, int out_fd, int err_fd) {
 
     char *canonical = realpath(target_exp.data ? target_exp.data : "", NULL);
     if (!canonical) {
-        dprintf(err_fd, "source-bash: %s: %s\n",
-                target_exp.data ? target_exp.data : "", strerror(errno));
+        sb_dprintf(err_fd, "source-bash: %s: %s\n",
+                   target_exp.data ? target_exp.data : "", strerror(errno));
         mpsh_buf_free(&target_exp);
         return 1;
     }
@@ -1421,7 +1729,7 @@ int mpsh_source_bash_cmd(char **argv, size_t argc, int out_fd, int err_fd) {
         if (!extract_snapshot_from_bash(canonical, extra_args, n_extra,
                                         skip_completions, suppress_output,
                                         out_fd, err_fd, &sn)) {
-            dprintf(err_fd, "source-bash: failed to source '%s'\n", canonical);
+            sb_dprintf(err_fd, "source-bash: failed to source '%s'\n", canonical);
             free(canonical);
             return 1;
         }
