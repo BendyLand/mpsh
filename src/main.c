@@ -148,12 +148,37 @@ static bool has_multiple_toplevel_stmts(const char *py_src) {
     return false;
 }
 
+/* Check if transpiled source's last executable line is a __sh_exec(...) shell statement */
+static bool chunk_ends_with_sh_exec(const char *py_src) {
+    if (!py_src) return false;
+    size_t len = strlen(py_src);
+    size_t pos = len;
+    while (pos > 0) {
+        size_t le = pos;
+        if (py_src[le - 1] == '\n') le--;
+        size_t ls = le;
+        while (ls > 0 && py_src[ls - 1] != '\n') ls--;
+        pos = ls;
+
+        size_t s = ls;
+        while (s < le && (py_src[s] == ' ' || py_src[s] == '\t' || py_src[s] == '\r')) s++;
+        if (s >= le || py_src[s] == '#') {
+            continue;
+        }
+        return (le - s >= 10 && memcmp(py_src + s, "__sh_exec(", 10) == 0);
+    }
+    return false;
+}
+
 static int run_python_source(const char *py_src, const char *source_label,
                              bool is_single_repl, int *out_forced_exit) {
     mp_parse_input_kind_t input_kind =
         (is_single_repl && !has_multiple_toplevel_stmts(py_src))
         ? MP_PARSE_SINGLE_INPUT
         : MP_PARSE_FILE_INPUT;
+
+    bool use_shell_rc = chunk_ends_with_sh_exec(py_src);
+    mpsh_reset_sh_exec_rc();
 
     mp_hal_set_interrupt_char(CHAR_CTRL_C);
     nlr_buf_t nlr;
@@ -172,7 +197,7 @@ static int run_python_source(const char *py_src, const char *source_label,
         mpsh_restore_shell_signals();
         mp_handle_pending(MP_HANDLE_PENDING_CALLBACKS_AND_EXCEPTIONS);
         nlr_pop();
-        return 0;
+        return use_shell_rc ? mpsh_get_sh_exec_rc() : 0;
     } else {
         mp_hal_set_interrupt_char(-1);
         mpsh_restore_shell_signals();

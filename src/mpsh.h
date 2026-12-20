@@ -143,6 +143,8 @@ void mpsh_env_unset_cstr(const char *key);
 char **mpsh_env_build_envp(const mpsh_env_kv_t *overrides, size_t n_overrides);
 void mpsh_env_free_envp(char **envp);
 void mpsh_rt_set_lastcmd(mp_obj_t pipeline_obj);
+void mpsh_reset_sh_exec_rc(void);
+int mpsh_get_sh_exec_rc(void);
 
 /* Scope & Command Resolution */
 bool mpsh_is_in_python_scope(const char *name, size_t len, bool *is_builtin_only);

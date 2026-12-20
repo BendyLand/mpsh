@@ -135,26 +135,107 @@ static size_t find_matching_closer(const char *s, size_t len, size_t start, char
  * Block-Local Variable Tracker (for disambiguating local math vs shell inside def/for)
  * ========================================================================== */
 
+static size_t measure_line_indent(const char *s, size_t len) {
+    size_t cols = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (s[i] == ' ') cols++;
+        else if (s[i] == '\t') cols += 4 - (cols % 4);
+        else break;
+    }
+    return cols;
+}
+
 typedef struct {
-    char **names;
+    char *name;
+    size_t scope_depth;
+} local_var_entry_t;
+
+typedef struct {
+    local_var_entry_t *entries;
     size_t len;
     size_t cap;
+    char **deleted_globals;
+    size_t del_len;
+    size_t del_cap;
+    size_t scope_indents[64];
+    size_t scope_sp;
 } local_vars_t;
 
-static void locals_add(local_vars_t *lv, const char *name, size_t nlen) {
+static void locals_unmark_deleted_global(local_vars_t *lv, const char *name, size_t nlen) {
+    for (size_t i = 0; i < lv->del_len; i++) {
+        if (strlen(lv->deleted_globals[i]) == nlen && memcmp(lv->deleted_globals[i], name, nlen) == 0) {
+            free(lv->deleted_globals[i]);
+            lv->deleted_globals[i] = lv->deleted_globals[--lv->del_len];
+            return;
+        }
+    }
+}
+
+static bool locals_is_deleted_global(const local_vars_t *lv, const char *name, size_t nlen) {
+    if (!lv) return false;
+    for (size_t i = 0; i < lv->del_len; i++) {
+        if (strlen(lv->deleted_globals[i]) == nlen && memcmp(lv->deleted_globals[i], name, nlen) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void locals_add_at_depth(local_vars_t *lv, const char *name, size_t nlen, size_t depth) {
     if (nlen == 0) {
         return;
     }
+    if (depth == 0) {
+        locals_unmark_deleted_global(lv, name, nlen);
+    }
     for (size_t i = 0; i < lv->len; i++) {
-        if (strlen(lv->names[i]) == nlen && memcmp(lv->names[i], name, nlen) == 0) {
+        if (lv->entries[i].scope_depth == depth &&
+            strlen(lv->entries[i].name) == nlen &&
+            memcmp(lv->entries[i].name, name, nlen) == 0) {
             return;
         }
     }
     if (lv->len + 1 > lv->cap) {
         lv->cap = lv->cap ? lv->cap * 2 : 16;
-        lv->names = realloc(lv->names, lv->cap * sizeof(char *));
+        lv->entries = realloc(lv->entries, lv->cap * sizeof(local_var_entry_t));
     }
-    lv->names[lv->len++] = strndup(name, nlen);
+    lv->entries[lv->len].name = strndup(name, nlen);
+    lv->entries[lv->len].scope_depth = depth;
+    lv->len++;
+}
+
+static void locals_remove_at_depth(local_vars_t *lv, const char *name, size_t nlen, size_t depth) {
+    for (size_t i = 0; i < lv->len; ) {
+        if (lv->entries[i].scope_depth == depth &&
+            strlen(lv->entries[i].name) == nlen &&
+            memcmp(lv->entries[i].name, name, nlen) == 0) {
+            free(lv->entries[i].name);
+            lv->entries[i] = lv->entries[--lv->len];
+        } else {
+            i++;
+        }
+    }
+    if (depth == 0 && !locals_is_deleted_global(lv, name, nlen)) {
+        if (lv->del_len + 1 > lv->del_cap) {
+            lv->del_cap = lv->del_cap ? lv->del_cap * 2 : 8;
+            lv->deleted_globals = realloc(lv->deleted_globals, lv->del_cap * sizeof(char *));
+        }
+        lv->deleted_globals[lv->del_len++] = strndup(name, nlen);
+    }
+}
+
+static void locals_pop_scopes_for_indent(local_vars_t *lv, size_t line_indent) {
+    while (lv->scope_sp > 0 && line_indent <= lv->scope_indents[lv->scope_sp - 1]) {
+        lv->scope_sp--;
+    }
+    for (size_t i = 0; i < lv->len; ) {
+        if (lv->entries[i].scope_depth > lv->scope_sp) {
+            free(lv->entries[i].name);
+            lv->entries[i] = lv->entries[--lv->len];
+        } else {
+            i++;
+        }
+    }
 }
 
 static bool locals_has(const local_vars_t *lv, const char *name, size_t nlen) {
@@ -162,7 +243,7 @@ static bool locals_has(const local_vars_t *lv, const char *name, size_t nlen) {
         return false;
     }
     for (size_t i = 0; i < lv->len; i++) {
-        if (strlen(lv->names[i]) == nlen && memcmp(lv->names[i], name, nlen) == 0) {
+        if (strlen(lv->entries[i].name) == nlen && memcmp(lv->entries[i].name, name, nlen) == 0) {
             return true;
         }
     }
@@ -171,26 +252,66 @@ static bool locals_has(const local_vars_t *lv, const char *name, size_t nlen) {
 
 static void locals_free(local_vars_t *lv) {
     for (size_t i = 0; i < lv->len; i++) {
-        free(lv->names[i]);
+        free(lv->entries[i].name);
     }
-    free(lv->names);
-    lv->names = NULL;
-    lv->len = lv->cap = 0;
+    free(lv->entries);
+    for (size_t i = 0; i < lv->del_len; i++) {
+        free(lv->deleted_globals[i]);
+    }
+    free(lv->deleted_globals);
+    memset(lv, 0, sizeof(*lv));
 }
 
-static void harvest_locals_from_py_line(local_vars_t *lv, const char *s, size_t len) {
+/* Harvest simple / tuple target identifiers in `s[0..end)` (`a, (b, *c)` -> `a`, `b`, `c`) */
+static void harvest_target_idents(local_vars_t *lv, const char *s, size_t end, size_t depth, bool remove_mode) {
+    size_t p = 0;
+    while (p < end) {
+        while (p < end && (s[p] == ' ' || s[p] == '\t' || s[p] == '(' || s[p] == ')' ||
+                           s[p] == '[' || s[p] == ']' || s[p] == ',' || s[p] == '*')) {
+            p++;
+        }
+        if (p >= end || !is_ident_start(s[p])) {
+            break;
+        }
+        size_t ns = p;
+        while (p < end && is_ident_cont(s[p])) {
+            p++;
+        }
+        /* Ignore attribute/subscript assignments like `obj.attr = 1` or `arr[0] = 1` */
+        if (p < end && (s[p] == '.' || s[p] == '[')) {
+            while (p < end && s[p] != ',') {
+                if (s[p] == '[' || s[p] == '(') {
+                    char cl_ch = (s[p] == '[') ? ']' : ')';
+                    size_t cl = find_matching_closer(s, end, p + 1, s[p], cl_ch);
+                    p = (cl < end) ? (cl + 1) : end;
+                } else {
+                    p++;
+                }
+            }
+            continue;
+        }
+        if (remove_mode) {
+            locals_remove_at_depth(lv, s + ns, p - ns, depth);
+        } else {
+            locals_add_at_depth(lv, s + ns, p - ns, depth);
+        }
+    }
+}
+
+static void harvest_locals_from_py_line(local_vars_t *lv, const char *s, size_t len, size_t line_indent) {
+    size_t cur_depth = lv->scope_sp;
     size_t i = 0;
     while (i < len && (s[i] == ' ' || s[i] == '\t')) {
         i++;
     }
-    if (strncmp(s + i, "async ", 6) == 0) {
+    if (i + 6 <= len && strncmp(s + i, "async ", 6) == 0) {
         i += 6;
         while (i < len && s[i] == ' ') {
             i++;
         }
     }
     /* def fname(p1, p2=..., *args, **kw): */
-    if (strncmp(s + i, "def ", 4) == 0 && is_ident_start(s[i + 4])) {
+    if (i + 4 < len && strncmp(s + i, "def ", 4) == 0 && is_ident_start(s[i + 4])) {
         i += 4;
         while (i < len && s[i] == ' ') {
             i++;
@@ -199,7 +320,12 @@ static void harvest_locals_from_py_line(local_vars_t *lv, const char *s, size_t 
         while (i < len && is_ident_cont(s[i])) {
             i++;
         }
-        locals_add(lv, s + ns, i - ns);
+        locals_add_at_depth(lv, s + ns, i - ns, cur_depth);
+        size_t inner_depth = cur_depth;
+        if (lv->scope_sp < 64) {
+            lv->scope_indents[lv->scope_sp++] = line_indent;
+            inner_depth = lv->scope_sp;
+        }
         while (i < len && s[i] != '(') {
             i++;
         }
@@ -226,7 +352,7 @@ static void harvest_locals_from_py_line(local_vars_t *lv, const char *s, size_t 
                     while (p < cl && is_ident_cont(s[p])) {
                         p++;
                     }
-                    locals_add(lv, s + ps, p - ps);
+                    locals_add_at_depth(lv, s + ps, p - ps, inner_depth);
                     expect_param = false;
                 } else {
                     p++;
@@ -236,7 +362,7 @@ static void harvest_locals_from_py_line(local_vars_t *lv, const char *s, size_t 
         return;
     }
     /* class CName... */
-    if (strncmp(s + i, "class ", 6) == 0 && is_ident_start(s[i + 6])) {
+    if (i + 6 < len && strncmp(s + i, "class ", 6) == 0 && is_ident_start(s[i + 6])) {
         i += 6;
         while (i < len && s[i] == ' ') {
             i++;
@@ -245,11 +371,14 @@ static void harvest_locals_from_py_line(local_vars_t *lv, const char *s, size_t 
         while (i < len && is_ident_cont(s[i])) {
             i++;
         }
-        locals_add(lv, s + ns, i - ns);
+        locals_add_at_depth(lv, s + ns, i - ns, cur_depth);
+        if (lv->scope_sp < 64) {
+            lv->scope_indents[lv->scope_sp++] = line_indent;
+        }
         return;
     }
     /* for a, b in ...: */
-    if (strncmp(s + i, "for ", 4) == 0) {
+    if (i + 4 < len && strncmp(s + i, "for ", 4) == 0) {
         i += 4;
         while (i < len) {
             while (i < len && (s[i] == ' ' || s[i] == '(' || s[i] == ')' || s[i] == ',' || s[i] == '*')) {
@@ -263,29 +392,113 @@ static void harvest_locals_from_py_line(local_vars_t *lv, const char *s, size_t 
                 while (i < len && is_ident_cont(s[i])) {
                     i++;
                 }
-                locals_add(lv, s + ns, i - ns);
+                locals_add_at_depth(lv, s + ns, i - ns, cur_depth);
             } else {
                 break;
             }
         }
         return;
     }
-    /* Simple / tuple assignment: a, b = ... or x = ... */
-    size_t scan = i;
-    size_t first_id_s = 0, first_id_e = 0;
-    if (scan < len && is_ident_start(s[scan])) {
-        first_id_s = scan;
-        while (scan < len && is_ident_cont(s[scan])) {
-            scan++;
+    /* del a, b */
+    if (i + 4 < len && strncmp(s + i, "del ", 4) == 0) {
+        size_t p = i + 4;
+        while (p < len && (s[p] == ' ' || s[p] == '\t')) p++;
+        if (p < len && s[p] != '$') {
+            harvest_target_idents(lv, s + p, len - p, cur_depth, true);
         }
-        first_id_e = scan;
-        while (scan < len && (s[scan] == ' ' || s[scan] == '\t')) {
-            scan++;
+        return;
+    }
+    /* import a, b as c  /  from pkg import a, b as c */
+    if ((i + 7 < len && strncmp(s + i, "import ", 7) == 0) ||
+        (i + 5 < len && strncmp(s + i, "from ", 5) == 0)) {
+        size_t p = i;
+        if (strncmp(s + i, "from ", 5) == 0) {
+            const char *imp = strstr(s + i, " import ");
+            if (!imp || (size_t)(imp - s) >= len) return;
+            p = (size_t)(imp - s) + 8;
+        } else {
+            p = i + 7;
         }
-        if (scan < len && s[scan] == '=' && (scan + 1 >= len || s[scan + 1] != '=')) {
-            locals_add(lv, s + first_id_s, first_id_e - first_id_s);
-        } else if (scan + 1 < len && strchr("+-*/%&|^", s[scan]) && s[scan + 1] == '=') {
-            locals_add(lv, s + first_id_s, first_id_e - first_id_s);
+        while (p < len) {
+            while (p < len && (s[p] == ' ' || s[p] == '\t' || s[p] == '(' || s[p] == ')' || s[p] == ',')) p++;
+            if (p >= len || s[p] == '#' || s[p] == '*') break;
+            if (!is_ident_start(s[p])) break;
+            size_t first_s = p;
+            while (p < len && is_ident_cont(s[p])) p++;
+            size_t first_e = p;
+            while (p < len && s[p] == '.') {
+                p++;
+                while (p < len && is_ident_cont(s[p])) p++;
+            }
+            while (p < len && s[p] == ' ') p++;
+            if (p + 3 < len && strncmp(s + p, "as ", 3) == 0) {
+                p += 3;
+                while (p < len && s[p] == ' ') p++;
+                size_t as_s = p;
+                while (p < len && is_ident_cont(s[p])) p++;
+                if (p > as_s) {
+                    locals_add_at_depth(lv, s + as_s, p - as_s, cur_depth);
+                }
+            } else {
+                locals_add_at_depth(lv, s + first_s, first_e - first_s, cur_depth);
+            }
+            while (p < len && s[p] != ',') p++;
+        }
+        return;
+    }
+    /* with ... as var:  /  except ... as err: */
+    if ((i + 5 < len && strncmp(s + i, "with ", 5) == 0) ||
+        (i + 7 < len && strncmp(s + i, "except ", 7) == 0)) {
+        int d = 0;
+        for (size_t p = i; p + 4 < len; p++) {
+            if (s[p] == '\'' || s[p] == '"') {
+                p = skip_quoted_literal(s, len, p) - 1;
+                continue;
+            }
+            if (s[p] == '(' || s[p] == '[' || s[p] == '{') d++;
+            else if (s[p] == ')' || s[p] == ']' || s[p] == '}') d--;
+            else if (d == 0 && (s[p] == ' ' || s[p] == '\t') &&
+                     strncmp(s + p + 1, "as ", 3) == 0) {
+                size_t ts = p + 4;
+                size_t te = ts;
+                int td = 0;
+                while (te < len && !(td == 0 && (s[te] == ':' || s[te] == ','))) {
+                    if (s[te] == '(' || s[te] == '[') td++;
+                    else if (s[te] == ')' || s[te] == ']') td--;
+                    te++;
+                }
+                harvest_target_idents(lv, s + ts, te - ts, cur_depth, false);
+                p = te - 1;
+            }
+        }
+        return;
+    }
+    /* Simple / tuple / augmented assignment: `a, b = ...` or `x += ...` */
+    {
+        int d = 0;
+        for (size_t p = i; p < len; p++) {
+            if (s[p] == '\'' || s[p] == '"') {
+                p = skip_quoted_literal(s, len, p) - 1;
+                continue;
+            }
+            if (s[p] == '#') break;
+            if (s[p] == '(' || s[p] == '[' || s[p] == '{') d++;
+            else if (s[p] == ')' || s[p] == ']' || s[p] == '}') d--;
+            else if (d == 0) {
+                if (s[p] == '=' && (p + 1 >= len || s[p + 1] != '=') &&
+                    (p == i || !strchr("!<>=:", s[p - 1]))) {
+                    size_t lhs_end = p;
+                    if (lhs_end > i && strchr("+-*/%@&|^", s[lhs_end - 1])) {
+                        lhs_end--;
+                        if (lhs_end > i && (s[lhs_end - 1] == '*' || s[lhs_end - 1] == '/' ||
+                                            s[lhs_end - 1] == '<' || s[lhs_end - 1] == '>')) {
+                            lhs_end--;
+                        }
+                    }
+                    harvest_target_idents(lv, s + i, lhs_end - i, cur_depth, false);
+                    break;
+                }
+            }
         }
     }
 }
@@ -615,7 +828,8 @@ static bool is_shell_statement_line(const char *s, size_t len, const local_vars_
     bool is_builtin_only = false;
     bool in_mp_scope = mpsh_is_in_python_scope(s, id_end, &is_builtin_only);
     bool in_locals = locals_has(locals, s, id_end);
-    bool in_user_py_scope = in_locals || (in_mp_scope && !is_builtin_only);
+    bool is_del_global = locals_is_deleted_global(locals, s, id_end);
+    bool in_user_py_scope = in_locals || (!is_del_global && in_mp_scope && !is_builtin_only);
     bool is_cmd_alias_or_builtin = mpsh_is_alias(s, id_end) || mpsh_is_shell_builtin(s, id_end);
 
     /* Character immediately following `id0` (no intervening whitespace) */
@@ -1199,7 +1413,8 @@ static size_t transpile_subproc_body(const char *s, size_t len, size_t start,
                         closed = true;
                         break;
                     }
-                    if (s[p] == '\\' && p + 1 < len && (s[p + 1] == q || s[p + 1] == '\\')) {
+                    if (s[p] == '\\' && p + 1 < len &&
+                        (s[p + 1] == q || s[p + 1] == '\\' || (q == '"' && s[p + 1] == '$'))) {
                         p++;
                         mpsh_buf_push(&lit, s[p++]);
                         continue;
@@ -1224,6 +1439,29 @@ static size_t transpile_subproc_body(const char *s, size_t len, size_t start,
                         PUSH_PART(pb.data, false, false, NULL, 0);
                         p = ve;
                         continue;
+                    }
+                    if (s[p] == '$' && p + 2 < len && s[p + 1] == '{' && is_ident_start(s[p + 2])) {
+                        size_t vs = p + 2, ve = vs;
+                        while (ve < len && is_ident_cont(s[ve])) ve++;
+                        if (ve < len && s[ve] == '}') {
+                            if (lit.len > 0) {
+                                mpsh_buf_t pb;
+                                mpsh_buf_init(&pb);
+                                emit_py_str_lit(&pb, lit.data, lit.len, '\'');
+                                PUSH_PART(pb.data, false, true, strndup(lit.data, lit.len), lit.len);
+                                mpsh_buf_clear(&lit);
+                            }
+                            mpsh_buf_t pb;
+                            mpsh_buf_init(&pb);
+                            mpsh_buf_puts(&pb, "__sh_envstr(");
+                            emit_py_str_lit(&pb, s + vs, ve - vs, '\'');
+                            mpsh_buf_puts(&pb, ", ");
+                            emit_py_str_lit(&pb, s + p, (ve + 1) - p, '\'');
+                            mpsh_buf_push(&pb, ')');
+                            PUSH_PART(pb.data, false, false, NULL, 0);
+                            p = ve + 1;
+                            continue;
+                        }
                     }
                     mpsh_buf_push(&lit, s[p++]);
                 }
@@ -1849,6 +2087,8 @@ mpsh_line_kind_t mpsh_classify_and_transpile(const char *src, mpsh_buf_t *out_py
         }
 
         any_non_comment = true;
+        size_t line_indent = measure_line_indent(src + pos, lend - pos);
+        locals_pop_scopes_for_indent(&locals, line_indent);
         /* Preserve exact leading indentation */
         mpsh_buf_append(out_py, src + pos, ls - pos);
 
@@ -1861,7 +2101,7 @@ mpsh_line_kind_t mpsh_classify_and_transpile(const char *src, mpsh_buf_t *out_py
                 mpsh_buf_push(out_py, '\n');
             }
         } else {
-            harvest_locals_from_py_line(&locals, src + ls, trim);
+            harvest_locals_from_py_line(&locals, src + ls, trim, line_indent);
             transpile_py_segment(src + ls, body_len, out_py, '\'');
         }
         pos = lend;
@@ -1983,16 +2223,6 @@ typedef struct {
     char opener;
     size_t line_indent;
 } bracket_frame_t;
-
-static size_t measure_line_indent(const char *s, size_t len) {
-    size_t cols = 0;
-    for (size_t i = 0; i < len; i++) {
-        if (s[i] == ' ') cols++;
-        else if (s[i] == '\t') cols += 4 - (cols % 4);
-        else break;
-    }
-    return cols;
-}
 
 /* Scan src tracking open quotes and open brackets; returns stack depth and sets *in_str */
 static size_t scan_open_brackets(const char *src, size_t len,

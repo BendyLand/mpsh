@@ -2478,8 +2478,24 @@ static mp_obj_t builtin_sh_inj(mp_obj_t spec) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(builtin_sh_inj_obj, builtin_sh_inj);
 
+static int g_last_sh_exec_rc = 0;
+
+void mpsh_reset_sh_exec_rc(void) {
+    g_last_sh_exec_rc = 0;
+}
+
+int mpsh_get_sh_exec_rc(void) {
+    return g_last_sh_exec_rc;
+}
+
 static mp_obj_t builtin_sh_exec(mp_obj_t spec) {
-    return mpsh_exec_subproc_spec(spec, MPSH_SUBPROC_STATEMENT);
+    mp_obj_t res = mpsh_exec_subproc_spec(spec, MPSH_SUBPROC_STATEMENT);
+    mpsh_session_obj_t *sess = MP_OBJ_TO_PTR(MP_STATE_PORT(mpsh_session_root));
+    if (sess && sess->lastcmd != mp_const_none && mp_obj_is_type(sess->lastcmd, &mpsh_cmd_pipeline_type)) {
+        mpsh_cmd_pipeline_obj_t *cp = MP_OBJ_TO_PTR(sess->lastcmd);
+        g_last_sh_exec_rc = cp->returncode;
+    }
+    return res;
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(builtin_sh_exec_obj, builtin_sh_exec);
 

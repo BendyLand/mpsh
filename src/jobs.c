@@ -2681,7 +2681,8 @@ int mpsh_exec_pure_shell_line(const char *line) {
                 had_quotes = true;
                 char q = line[i++];
                 while (i < len && line[i] != q) {
-                    if (line[i] == '\\' && i + 1 < len && (line[i + 1] == q || line[i + 1] == '\\')) {
+                    if (line[i] == '\\' && i + 1 < len &&
+                        (line[i + 1] == q || line[i + 1] == '\\' || (q == '"' && line[i + 1] == '$'))) {
                         i++;
                         mpsh_buf_push(&word, line[i++]);
                         continue;
@@ -2694,11 +2695,24 @@ int mpsh_exec_pure_shell_line(const char *line) {
                             ve++;
                         }
                         if (!mpsh_env_lookup_cstr(line + vs, ve - vs, &word)) {
-                            /* Keep literal $VAR inside quotes if undefined, or empty? In Xonsh expand_path keeps or expands defined vars */
                             mpsh_buf_append(&word, line + i, ve - i);
                         }
                         i = ve;
                         continue;
+                    }
+                    if (line[i] == '$' && line[i + 1] == '{' &&
+                        (isalpha((unsigned char)line[i + 2]) || line[i + 2] == '_')) {
+                        size_t vs = i + 2, ve = vs;
+                        while (isalnum((unsigned char)line[ve]) || line[ve] == '_') {
+                            ve++;
+                        }
+                        if (line[ve] == '}') {
+                            if (!mpsh_env_lookup_cstr(line + vs, ve - vs, &word)) {
+                                mpsh_buf_append(&word, line + i, (ve + 1) - i);
+                            }
+                            i = ve + 1;
+                            continue;
+                        }
                     }
                     mpsh_buf_push(&word, line[i++]);
                 }

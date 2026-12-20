@@ -1,88 +1,212 @@
 # mpsh
 
-`mpsh` is a fast, Xonsh-inspired hybrid POSIX shell and Python 3 environment written in C on top of **MicroPython**. It compiles into a ~700 KB standalone binary that starts in **~1.7 ms**, letting you mix standard POSIX shell pipelines, Python 3 control flow, and Xonsh hybrid expressions at the interactive prompt or in `.xsh` scripts without the startup or per-command overhead of a pure-Python shell parser.
+`mpsh` is a fast, Xonsh-inspired hybrid shell that lets you mix POSIX shell commands and Python 3 in the same prompt or script. Built in C on top of MicroPython, it compiles to a ~700 KB standalone binary and starts in under 2 ms.
 
-## Architecture
+```python
+# Run regular shell pipelines
+git status -s | head -n 5
 
-- **Untouched MicroPython VM Core:** Builds out-of-tree against MicroPython's C compiler/VM (`py/`), POSIX VFS (`extmod/`), and Unix port modules (`os`, `sys`, `time`, `json`, `re`, `io`, `math`, `random`, `termios`, `socket`, `ffi`, `_thread`) without modifying MicroPython's core grammar or parser.
-- **Three-Path Native C Dispatcher ([src/transpile.c](src/transpile.c)):**
-  1. **Pure Shell Fast-Path:** Top-level shell commands and pipelines (`git status -s | head -n 5`, `cd ..`, redirections, `&&`/`||`, background jobs `&`) bypass the Python compiler entirely and execute directly in the native C POSIX job controller ([src/jobs.c](src/jobs.c)).
-  2. **Pure Python Blocks:** Standard Python statements, functions, classes, and multi-line blocks pass straight into MicroPython's C lexer and bytecode compiler (`mp_parse` $\rightarrow$ `mp_compile`).
-  3. **Hybrid Source-to-Source Transpiler:** Rewrites hybrid Python/shell statements and expressions into compact MicroPython calls backed by native C runtime types and builtins ([src/xonsh_rt.c](src/xonsh_rt.c)).
-- **Nanosecond C Scope Disambiguation:** Resolves ambiguous expressions like `ls -l` vs. `ls - 3` or `bin/tool` vs. `a / b` by querying MicroPython's live `mp_globals_get()` / `mp_locals_get()` hash maps directly in C (`qstr_find_strn` + `mp_map_lookup`). Unbound identifiers dispatch as shell commands; live Python variables evaluate as Python expressions.
+# Mix Python control flow, globs, and shell commands naturally
+for f in g`src/*.c`.sorted():
+    lines = int($(wc -l < @(f)))
+    if lines > 500:
+        echo @(f) has @(lines) lines
+```
 
-## Features
+## Tour by Example
 
-### Subprocess & Hybrid Operators
-- `$(cmd)` — Capture `stdout` as a `str` (supports `@lines` and `@json` decorators: `$(@lines ls src)`, `$(@json cat config.json)`).
-- `!(cmd)` — Non-blocking captured `CommandPipeline` object (`.out`, `.output`, `.err`, `.raw_out`, `.rtn`/`.returncode`, `.end()`, truthiness on exit code `0`, `int()`/`str()`/`==` casting, line iteration).
-- `![cmd]` — Stream output to terminal and return a `CommandPipeline` (captures `.out` too when `$XONSH_CAPTURE_ALWAYS = True`).
-- `$[cmd]` — Stream directly to terminal and return `None`.
-- `@$(cmd)` — Capture `stdout`, split shell-aware tokens, and splice into command arguments.
-- `@(expr)` — Evaluate any Python expression and splice into arguments (strings, numbers, lists, tuples, generators, callables in pipeline stages, and outer-product adjacent tokens such as `a@([1, 2])b` $\rightarrow$ `a1b a2b`).
-- `@!(expr)` and `cmd! raw args` — Raw expression source capture and literal rest-of-line subprocess macros.
-- F-strings with hybrid expressions: `f"user={$USER}, branch={$(git branch --show-current)}"`.
+### Shell & Python in One Prompt
 
-### Environment, Paths, Globbing & Session (`@`)
-- **Typed Environment (`@.env`):** Read, assign, and delete via `$VAR`, `${expr}`, `del $VAR`, and walrus `($VAR := val)`. `*PATH` and `*DIRS` variables behave as Python lists (`$PATH.append('/opt/bin')`) and detype automatically to `:`-joined strings for child processes.
-- **Scoped Overrides:** `with @.env.swap(LANG='C', SECRET=@.env.DELETE_VAR):` and inline per-command prefixes `$FOO=bar $SECRET=@.env.DELETE_VAR cmd`.
-- **Globbing & `XonshList`:** Normal and recursive globs (``g`**/*.c` ``), regex globs (`` `a(a+|b+)a` `` / ``r`\w+\.c` ``), capture-group match globs (``m`src/(.*)\.c` ``), formatted globs (``gf`{prefix}*` ``), and custom `@func`pat`` search, returning chainable `XonshList` objects (`.files()`, `.dirs()`, `.exists()`, `.visible()`, `.hidden()`, `.paths()`, `.select()`, `.filter()`, `.unique()`, `.sorted()`).
-- **Path Literals:** `p'/path/to/file'` and `pf'{base}/sub'` returning `PosixPath` objects (`/` join operator, `.exists()`, `.is_file()`, `.is_dir()`, `.name`, `.stem`, `.suffix`, `.parent`, `.expanduser()`, `.resolve()`).
-- **Session Helpers:** `@.imp.<module>` inline dynamic importer (`@.imp.json.dumps(...)`), `@.lastcmd` for the previous pipeline result, `aliases` dictionary + `@aliases.register` decorator, and `?` object/env introspection (`$PATH?`, `range?`).
+Type shell commands or Python expressions directly—no mode switching required. Identifiers default to shell commands unless they're defined as Python variables in scope:
 
-### Interactive Shell, Job Control & Tab Completion
-- **POSIX Job Control:** Multi-stage pipelines (`|`, `e>p`, `a>p`), POSIX and Xonsh redirections (`>`, `>>`, `<`, `o>`, `e>`, `2>`, `a>`, `&>`, `2>&1`, `e>o`, `o>e`), logical chains (`&&`, `||`, `;`), subshells `(...)`, background jobs `&`, and `jobs` / `fg` / `bg`.
-- **Directory Stack & Builtins:** `cd` (with `cd -`, `$CDPATH`, and `$AUTO_PUSHD`), `pushd`, `popd`, `dirs`, `export`, `unset`, `which`, `showcmd`, `history`, `exit`.
-- **Context-Aware Tab Completion ([src/complete.c](src/complete.c), [src/readline_mpsh.c](src/readline_mpsh.c)):** Completes commands, aliases, `$PATH` executables, file/directory paths (preserving `~/` and `$VAR/` prefixes and auto-quoting spaces), `cd` directories, `$ENV`/`${ENV}` variables, `import` modules, `source-bash` flags, and live Python/`@.` dotted attributes, with longest-common-prefix expansion and a multi-column candidate grid.
-- **Multi-Line Block Editing:** Right-aligns continuation prompts (`... `) to the exact visual column of the primary prompt, auto-indents after `:` headers and open `(`, `[`, `{` brackets, auto-dedents after `return`/`break`/`continue`/`raise`/`pass`, live-dedents `else:`/`elif`/`except`/`finally:`/`case` and closing `)`/`]`/`}` in place, supports 4-space tab-stop `Backspace`/`Tab` and `Shift-Tab` dedent anywhere on the line, and submits blocks on a single `Enter` from an auto-indented blank line.
-- **Startup & History:** Loads `~/.mpshrc` (or `~/.mpshrc.xsh`), persists history to `~/.mpsh_history`, and supports custom string or callable `$PROMPT`.
+```python
+ls -la | grep '\.c$'
+mkdir -p tmp && cd tmp
 
-### Bash Compatibility (`source-bash`)
-Import your existing Bash aliases, custom functions, and environment exports by adding `source-bash` to `~/.mpshrc`:
+# Python math, loops, and functions work directly
+total = sum(x * x for x in range(10))
+print(f"total = {total}")
 
-```xonsh
+# Live scope disambiguates automatically:
+ls -d /tmp        # runs /bin/ls
+ls = 10
+ls - 3            # -> 7 (Python subtraction)
+```
+
+Redirections support both POSIX and Xonsh shorthand:
+
+```python
+my_cmd > out.txt 2> err.txt
+my_cmd &> all.log          # or: my_cmd a> all.log
+my_cmd e>o | grep WARN     # merge stderr into stdout pipe (same as 2>&1 |)
+sleep 10 &                 # background jobs: jobs, fg, bg
+```
+
+### Capturing Commands (`$()`, `!()`, `![]`)
+
+Capture output as strings, parsed lines, JSON, or rich result objects:
+
+```python
+# $(cmd) captures stdout as a string
+branch = $(git branch --show-current)
+print(f"On branch {branch} as {$USER}")
+
+# Built-in @lines and @json capture decorators
+files  = $(@lines git ls-files src/)
+config = $(@json cat package.json)
+
+# !(cmd) captures status, stdout, and stderr without raising on failure
+if !(grep -q "TODO" README.md):
+    print("Found TODOs!")
+
+res = !(sh -c "echo ok; echo oops >&2; exit 3")
+print(res.rtn, res.out, res.err)   # 3 'ok' 'oops\n'
+
+# Stream lines from a command directly into a Python loop
+for line in !(ps aux):
+    if "mpsh" in line:
+        print(line.strip())
+
+# ![cmd] streams live to the terminal while still returning a CommandPipeline
+if !(make -j4):
+    ![./mpsh --version]
+```
+
+### Splicing Python into Shell Commands (`@()`)
+
+Use `@(expr)` anywhere in a shell command to splice strings, numbers, lists, or computed arguments:
+
+```python
+flags = ["-l", "-h"]
+target = "src"
+ls @(flags) @(target)              # runs: ls -l -h src
+
+# Adjacent @() lists expand as an outer product
+echo file_@([1, 2])_@(['a', 'b'])  # -> file_1_a file_1_b file_2_a file_2_b
+
+# @$(cmd) splits command output into arguments
+rm -f @$(find . -name '*.tmp')
+```
+
+### Environment Variables (`$VAR` & `@.env`)
+
+Environment variables use `$NAME` syntax everywhere (both in shell commands and Python expressions). `*PATH` variables behave as Python lists:
+
+```python
+$EDITOR = "hx"
+$PATH.insert(0, str(p"~/.local/bin".expanduser()))
+
+# Dynamic lookup, existence checks, and deletion
+$TEMP_VAR = "hello"
+key = "EDITOR"
+print(${key}, "EDITOR" in @.env)
+del $TEMP_VAR
+
+# Per-command or scoped environment overrides
+$LANG=C sort data.txt
+
+with @.env.swap(DEBUG="1", SECRET=@.env.DELETE_VAR):
+    ./run_app.sh
+```
+
+### Globs & Path Literals
+
+Backtick globs return chainable `XonshList` results, and `p'...'` / `pf'...'` create path objects:
+
+```python
+# Standard/recursive globs (g``), regex globs (r``), and capture-group globs (m``)
+c_files   = g`src/**/*.c`.files().visible().sorted()
+numbered  = r`test_\d+\.py`
+stems     = m`src/(.*)\.c`         # returns captured stem names, e.g. ['main', 'jobs', ...]
+
+# Path literals with '/' joining and filesystem helpers
+root = p"~/code/mpsh".expanduser()
+cfg  = root / "src" / "mpsh.h"
+if cfg.is_file():
+    print(cfg.name, cfg.stem, cfg.suffix)
+```
+
+### Aliases & `~/.mpshrc`
+
+Configure `mpsh` in `~/.mpshrc` (or `~/.mpshrc.xsh`). Aliases can be shell strings, argument lists, or Python functions—and Python function aliases can participate directly in shell pipelines:
+
+```python
+# ~/.mpshrc
+aliases["ll"] = "ls -la --color=auto"
+aliases["gs"] = ["git", "status", "-sb"]
+
+@aliases.register
+def upper(args, stdin=None):
+    text = stdin if stdin is not None else " ".join(args)
+    print(text.upper(), end="")
+
+# Custom prompt (string template or Python function)
+$PROMPT = lambda: f"{$USER} {p'.'.resolve().name} @ "
+
+# Inline module imports without cluttering globals
+now = @.imp.time.time()
+```
+
+Then at the prompt:
+
+```python
+echo "hello world" | upper         # -> HELLO WORLD
+```
+
+### Reusing Your `.bashrc` (`source-bash`)
+
+Already have aliases, functions, or tools like `zoxide` configured in `~/.bashrc`? Import them straight into `mpsh`:
+
+```python
 # ~/.mpshrc
 source-bash ~/.bashrc
 ```
 
-- **Simple aliases** (`alias ll='ls -la'`) run directly via `execve` with zero Bash overhead.
-- **Complex aliases & Bash functions** (using `[[ ... ]]`, `${1:-default}`, `local`, pipes, or private helper functions/variables) are wrapped as callables that sync post-call `$PWD` (so `mkcd` works) and `export` changes back into `mpsh`. Includes automatic `zoxide` directory-change hook integration when `zoxide` is detected.
-- **Transitive `mtime` Cache (`~/.cache/mpsh/`):** Tracks `mtime` and size of `~/.bashrc` and every file it sources (such as `~/.bash_aliases`). Warm startups load from cache in **< 0.1 ms** without spawning `bash`, and editing any watched file invalidates the cache automatically (`source-bash --reload` forces a refresh).
-
-## Building & Testing
-
-Ensure a checkout of [MicroPython](https://github.com/micropython/micropython) is present at `./micropython` (plus system `gcc` and `libffi-dev`), then build and run the test suite:
-
-```bash
-git clone --depth 1 https://github.com/micropython/micropython.git micropython   # if not already present
-make -j4
-make test
+```python
+ll                                 # simple aliases run directly with zero bash overhead
+mkcd my_project                    # bash functions sync directory & exported env changes back
+z mpsh                             # zoxide jumps and directory hooks work out of the box
+source-bash --reload               # force refresh (normally auto-cached by file mtime in <0.1 ms)
 ```
 
-### Cross-Platform Release Archives
+## Interactive Features
 
-To cross-compile standalone release binaries for **Linux** (static `musl`), **macOS**, and **Windows** across both **`x86_64`** and **`arm64`** and bundle each into `dist/mpsh-<version>-<os>-<arch>.tar.gz` (requires [Zig](https://ziglang.org/download/) `>= 0.12` on `PATH`):
+- **Context-Aware Tab Completion:** Completes commands, aliases, `$PATH` binaries, file paths (preserving `~/` and `$VAR/` and quoting spaces), `cd` directories, `$ENV` variables, `import` modules, and Python attributes (`@.` / `obj.`).
+- **Smart Multi-Line Blocks:** Continuation prompts (`... `) align with your prompt column, blocks auto-indent after `:` and open brackets, `else:`/`elif`/`except`/`finally:` and closing brackets auto-dedent as you type, `Tab` / `Shift-Tab` / `Backspace` snap to 4-space stops, and pressing `Enter` on an empty auto-indented line runs the block immediately.
+- **Builtins & Directory Stack:** `cd` (with `cd -`, `$CDPATH`, `$AUTO_PUSHD`), `pushd`, `popd`, `dirs`, `jobs`, `fg`, `bg`, `export`, `unset`, `which`, `showcmd`, `history`, `source-bash`, `exit`, plus `?` introspection (`$PATH?`, `range?`).
+
+## Building & Releases
+
+Ensure a checkout of [MicroPython](https://github.com/micropython/micropython) is at `./micropython` (along with `gcc` and `libffi-dev`), then build:
+
+```bash
+git clone --depth 1 https://github.com/micropython/micropython.git micropython
+make -j4
+make test                                  # run all 12 test suites (194 checks)
+./tests/run_tests.sh --list                # list individual suites
+./tests/run_tests.sh scope pty             # run matching suites only
+```
+
+To cross-compile standalone release archives (`dist/mpsh-<version>-<os>-<arch>.tar.gz`) for **Linux**, **macOS**, and **Windows** on **`x86_64`** and **`arm64`** (requires [Zig](https://ziglang.org/download/) `>= 0.12`):
 
 ```bash
 make release
-# or directly:
-./scripts/build_releases.sh               # builds all 6 targets + dist/SHA256SUMS
-./scripts/build_releases.sh --version 0.2.0 linux-x86_64 macos-arm64
+# or build specific targets:
+./scripts/build_releases.sh linux-x86_64 macos-arm64
 ```
 
-## Usage
+## CLI Usage
 
 ```bash
-# Start interactive hybrid shell
-./mpsh
-
-# Execute a hybrid one-liner
-./mpsh -c 'for f in g`src/*.c`: wc -l @(f)'
-
-# Run a .xsh script with startup env defines and positional $ARGS ($ARG1, $ARG2, ...)
-./mpsh -DENV=dev script.xsh arg1 arg2
-
-# Inspect how a line is classified ([PURE_SHELL] vs transpiled MicroPython)
-./mpsh --dump-transpile 'git status -s | head -n 5'
-./mpsh --dump-transpile 'files = $(@lines ls src); echo @(files[:2])'
+./mpsh                                         # start interactive shell
+./mpsh -c 'for f in g`src/*.c`: wc -l @(f)'    # run a one-liner
+./mpsh -DENV=prod deploy.xsh arg1 arg2         # run a script ($ARGS, $ARG1, ...)
+./mpsh --no-rc                                 # skip loading ~/.mpshrc
+./mpsh --dump-transpile 'echo @(1 + 2)'        # inspect transpiled MicroPython code
 ```
+
+## How It Stays Fast
+
+- **Direct C Fast-Path for Shell Commands:** Plain shell lines (`git status | head`, `cd ..`, redirections) bypass Python parsing completely and run straight through `mpsh`'s C job controller.
+- **Zero-Overhead Pure Python:** Standard Python code goes straight to MicroPython's C bytecode compiler with no AST middleman.
+- **Lightweight Hybrid Transpiler:** Only lines that mix shell and Python (`$()`, `!()`, `@()`, `$VAR`, backtick globs) are rewritten in C into compact MicroPython runtime calls.
