@@ -210,4 +210,147 @@ static inline bool mpsh_fnmatch(const char *pat, const char *str) {
 #endif
 }
 
+/* ==========================================================================
+ * UTF-8 Codepoint Decoding & Terminal Column Width (East Asian Wide / Emoji)
+ * ========================================================================== */
+
+static inline uint32_t mpsh_utf8_decode(const char *s, size_t len, size_t *out_bytes) {
+    if (len == 0) {
+        if (out_bytes) *out_bytes = 0;
+        return 0;
+    }
+    unsigned char c0 = (unsigned char)s[0];
+    if (c0 < 0x80) {
+        if (out_bytes) *out_bytes = 1;
+        return c0;
+    }
+    if ((c0 & 0xe0) == 0xc0 && len >= 2 && ((unsigned char)s[1] & 0xc0) == 0x80) {
+        uint32_t cp = ((uint32_t)(c0 & 0x1f) << 6) | (uint32_t)((unsigned char)s[1] & 0x3f);
+        if (cp >= 0x80) {
+            if (out_bytes) *out_bytes = 2;
+            return cp;
+        }
+    } else if ((c0 & 0xf0) == 0xe0 && len >= 3 &&
+               ((unsigned char)s[1] & 0xc0) == 0x80 &&
+               ((unsigned char)s[2] & 0xc0) == 0x80) {
+        uint32_t cp = ((uint32_t)(c0 & 0x0f) << 12) |
+                      ((uint32_t)((unsigned char)s[1] & 0x3f) << 6) |
+                      (uint32_t)((unsigned char)s[2] & 0x3f);
+        if (cp >= 0x800) {
+            if (out_bytes) *out_bytes = 3;
+            return cp;
+        }
+    } else if ((c0 & 0xf8) == 0xf0 && len >= 4 &&
+               ((unsigned char)s[1] & 0xc0) == 0x80 &&
+               ((unsigned char)s[2] & 0xc0) == 0x80 &&
+               ((unsigned char)s[3] & 0xc0) == 0x80) {
+        uint32_t cp = ((uint32_t)(c0 & 0x07) << 18) |
+                      ((uint32_t)((unsigned char)s[1] & 0x3f) << 12) |
+                      ((uint32_t)((unsigned char)s[2] & 0x3f) << 6) |
+                      (uint32_t)((unsigned char)s[3] & 0x3f);
+        if (cp >= 0x10000 && cp <= 0x10ffff) {
+            if (out_bytes) *out_bytes = 4;
+            return cp;
+        }
+    }
+    if (out_bytes) *out_bytes = 1;
+    return c0;
+}
+
+static inline size_t mpsh_codepoint_width(uint32_t cp) {
+    if (cp < 0x20 || (cp >= 0x7f && cp < 0xa0)) {
+        return 0;
+    }
+    /* Zero-width combining marks & variation selectors */
+    if ((cp >= 0x0300 && cp <= 0x036f) ||
+        (cp >= 0x1ab0 && cp <= 0x1aff) ||
+        (cp >= 0x1dc0 && cp <= 0x1dff) ||
+        (cp >= 0x20d0 && cp <= 0x20ff) ||
+        (cp >= 0xfe00 && cp <= 0xfe0f) ||
+        (cp >= 0xfe20 && cp <= 0xfe2f) ||
+        cp == 0x200b || cp == 0x200d) {
+        return 0;
+    }
+    /* East Asian Wide / Fullwidth (CJK, Hiragana, Katakana, Hangul) & Emoji */
+    if ((cp >= 0x1100 && cp <= 0x115f) ||
+        cp == 0x2329 || cp == 0x232a ||
+        (cp >= 0x2e80 && cp <= 0x303e) ||
+        (cp >= 0x3040 && cp <= 0xa4cf) ||
+        (cp >= 0xac00 && cp <= 0xd7a3) ||
+        (cp >= 0xf900 && cp <= 0xfaff) ||
+        (cp >= 0xfe10 && cp <= 0xfe19) ||
+        (cp >= 0xfe30 && cp <= 0xfe6f) ||
+        (cp >= 0xff00 && cp <= 0xff60) ||
+        (cp >= 0xffe0 && cp <= 0xffe6) ||
+        (cp >= 0x1f300 && cp <= 0x1f64f) ||
+        (cp >= 0x1f680 && cp <= 0x1f6ff) ||
+        (cp >= 0x1f900 && cp <= 0x1f9ff) ||
+        (cp >= 0x1fa70 && cp <= 0x1faff) ||
+        (cp >= 0x20000 && cp <= 0x2fffd) ||
+        (cp >= 0x30000 && cp <= 0x3fffd)) {
+        return 2;
+    }
+    return 1;
+}
+
+static inline size_t mpsh_utf8_cols(const char *s, size_t len) {
+    size_t cols = 0;
+    size_t i = 0;
+    while (i < len) {
+        size_t n = 1;
+        uint32_t cp = mpsh_utf8_decode(s + i, len - i, &n);
+        cols += mpsh_codepoint_width(cp);
+        i += (n > 0) ? n : 1;
+    }
+    return cols;
+}
+
+static inline size_t mpsh_utf8_prev_char_len(const char *buf, size_t pos, size_t min_pos) {
+    if (pos <= min_pos) {
+        return 0;
+    }
+    size_t total = 0;
+    size_t cur = pos;
+    while (cur > min_pos) {
+        size_t start = cur - 1;
+        size_t cont = 0;
+        while (start > min_pos && cont < 3 && (((unsigned char)buf[start] & 0xc0) == 0x80)) {
+            start--;
+            cont++;
+        }
+        size_t n = 0;
+        uint32_t cp = mpsh_utf8_decode(buf + start, cur - start, &n);
+        if (n != cur - start) {
+            /* Malformed tail byte: step back 1 byte */
+            total += 1;
+            break;
+        }
+        total += (cur - start);
+        cur = start;
+        if (mpsh_codepoint_width(cp) > 0 || cur <= min_pos) {
+            break;
+        }
+    }
+    return total;
+}
+
+static inline size_t mpsh_utf8_next_char_len(const char *buf, size_t pos, size_t max_len) {
+    if (pos >= max_len) {
+        return 0;
+    }
+    size_t n = 1;
+    mpsh_utf8_decode(buf + pos, max_len - pos, &n);
+    size_t end = pos + (n > 0 ? n : 1);
+    /* Include any trailing zero-width combining marks attached to this base character */
+    while (end < max_len) {
+        size_t cn = 1;
+        uint32_t cp = mpsh_utf8_decode(buf + end, max_len - end, &cn);
+        if (cn == 0 || mpsh_codepoint_width(cp) > 0 || cp < 0x80) {
+            break;
+        }
+        end += cn;
+    }
+    return end - pos;
+}
+
 #endif /* MPSH_PLATFORM_H */

@@ -355,13 +355,14 @@ char *mpsh_format_prompt(void) {
  * Interactive Hybrid REPL & Script File Execution
  * ========================================================================== */
 
-/* Measure visible terminal column width of the last line of `ps1` (stripping ANSI escapes & UTF-8 cont bytes) */
+/* Measure visible terminal column width of the last line of `ps1` (stripping ANSI escapes & counting wcwidth) */
 static size_t visible_prompt_last_line_cols(const char *ps1) {
     if (!ps1) return 0;
     const char *last_nl = strrchr(ps1, '\n');
     const char *s = last_nl ? (last_nl + 1) : ps1;
+    size_t slen = strlen(s);
     size_t cols = 0;
-    for (size_t i = 0; s[i];) {
+    for (size_t i = 0; i < slen;) {
         unsigned char c = (unsigned char)s[i];
         if (c == 0x01 || c == 0x02 || c == '\r') {
             i++;
@@ -387,11 +388,10 @@ static size_t visible_prompt_last_line_cols(const char *ps1) {
             }
             continue;
         }
-        /* Count UTF-8 leading codepoint bytes (ignore continuation bytes 10xxxxxx) */
-        if ((c & 0xc0) != 0x80 && c >= 0x20) {
-            cols++;
-        }
-        i++;
+        size_t n = 1;
+        uint32_t cp = mpsh_utf8_decode(s + i, slen - i, &n);
+        cols += mpsh_codepoint_width(cp);
+        i += (n > 0) ? n : 1;
     }
     return cols;
 }
@@ -567,7 +567,11 @@ static int run_script_file(const char *filepath) {
     return rc;
 }
 
-static void maybe_load_rc_file(void) {
+static void maybe_load_rc_file(const char *custom_rc) {
+    if (custom_rc != NULL) {
+        run_script_file(custom_rc);
+        return;
+    }
     const char *home = mpsh_os_home();
     if (!home) return;
     const char *candidates[] = { ".mpshrc", ".mpshrc.xsh", NULL };
@@ -594,6 +598,7 @@ static void print_usage(const char *prog) {
         "  -c <cmd>              Execute hybrid Python/shell command string and exit\n"
         "  -i                    Enter interactive shell after executing -c or script\n"
         "  -D<NAME>=<VAL>        Set environment variable $NAME in @.env at startup\n"
+        "  --rc <file>           Load custom RC file on startup instead of ~/.mpshrc\n"
         "  --no-rc               Do not load ~/.mpshrc on interactive startup\n"
         "  --dump-transpile <s>  Print transpiled MicroPython code (or [PURE_SHELL]) and exit\n"
         "  -X heapsize=<n>[K|M]  Configure MicroPython GC heap size (default %ldM)\n"
@@ -704,6 +709,7 @@ MP_NOINLINE int main_(int argc, char **argv) {
     /* Parse CLI arguments */
     bool inspect = false;
     bool no_rc = false;
+    const char *custom_rc_file = NULL;
     const char *cmd_str = NULL;
     const char *dump_str = NULL;
     const char *script_file = NULL;
@@ -718,6 +724,14 @@ MP_NOINLINE int main_(int argc, char **argv) {
             inspect = true;
         } else if (strcmp(argv[a], "--no-rc") == 0) {
             no_rc = true;
+        } else if (strcmp(argv[a], "--rc") == 0) {
+            if (a + 1 >= argc) {
+                fprintf(stderr, "mpsh: --rc requires a file path\n");
+                return 2;
+            }
+            custom_rc_file = argv[++a];
+        } else if (strncmp(argv[a], "--rc=", 5) == 0) {
+            custom_rc_file = argv[a] + 5;
         } else if (strcmp(argv[a], "-X") == 0 && a + 1 < argc) {
             a++;
         } else if (strncmp(argv[a], "-D", 2) == 0) {
@@ -794,6 +808,12 @@ MP_NOINLINE int main_(int argc, char **argv) {
     bool will_repl = (cmd_str == NULL && script_file == NULL && isatty(STDIN_FILENO)) || inspect;
     mpsh_jobs_init(will_repl);
 
+    bool rc_loaded = false;
+    if (!no_rc && custom_rc_file != NULL) {
+        maybe_load_rc_file(custom_rc_file);
+        rc_loaded = true;
+    }
+
     int ret = 0;
     if (cmd_str != NULL) {
         int forced = 0;
@@ -834,8 +854,8 @@ MP_NOINLINE int main_(int argc, char **argv) {
     }
 
     if ((cmd_str == NULL && script_file == NULL && isatty(STDIN_FILENO)) || inspect) {
-        if (!no_rc) {
-            maybe_load_rc_file();
+        if (!no_rc && !rc_loaded) {
+            maybe_load_rc_file(custom_rc_file);
         }
         mpsh_read_history();
         ret = run_interactive_repl();

@@ -169,7 +169,9 @@ bool mpsh_unwrap_at_box(mp_obj_t obj, mp_obj_t *out_val);
 
 /* Job Controller & Shell Engine (jobs.c) */
 void mpsh_jobs_init(bool interactive);
+void mpsh_jobs_reap_async(void);
 void mpsh_jobs_reap_background(bool notify);
+bool mpsh_jobs_has_active(void);
 void mpsh_restore_shell_signals(void);
 int mpsh_exec_pure_shell_line(const char *line);
 mp_obj_t mpsh_exec_subproc_spec(mp_obj_t spec, mpsh_subproc_mode_t mode);

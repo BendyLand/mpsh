@@ -1285,6 +1285,54 @@ void mpsh_cmd_pipeline_wait(mpsh_cmd_pipeline_obj_t *self) {
 #endif
 }
 
+/* Construct a MicroPython str from raw subprocess bytes, replacing malformed UTF-8 with U+FFFD */
+static mp_obj_t mpsh_new_str_utf8_safe(const char *s, size_t len) {
+    if (!s || len == 0) {
+        return MP_OBJ_NEW_QSTR(MP_QSTR_);
+    }
+    bool all_valid = true;
+    for (size_t i = 0; i < len;) {
+        unsigned char c0 = (unsigned char)s[i];
+        if (c0 < 0x80) {
+            i++;
+            continue;
+        }
+        size_t n = 1;
+        uint32_t cp = mpsh_utf8_decode(s + i, len - i, &n);
+        if (n < 2 || (cp >= 0xd800 && cp <= 0xdfff)) {
+            all_valid = false;
+            break;
+        }
+        i += n;
+    }
+    if (all_valid) {
+        return mp_obj_new_str(s, len);
+    }
+    mpsh_buf_t clean;
+    mpsh_buf_init(&clean);
+    mpsh_buf_reserve(&clean, len + 16);
+    for (size_t i = 0; i < len;) {
+        unsigned char c0 = (unsigned char)s[i];
+        if (c0 < 0x80) {
+            mpsh_buf_push(&clean, (char)c0);
+            i++;
+            continue;
+        }
+        size_t n = 1;
+        uint32_t cp = mpsh_utf8_decode(s + i, len - i, &n);
+        if (n >= 2 && !(cp >= 0xd800 && cp <= 0xdfff)) {
+            mpsh_buf_append(&clean, s + i, n);
+            i += n;
+        } else {
+            mpsh_buf_append(&clean, "\xef\xbf\xbd", 3);
+            i++;
+        }
+    }
+    mp_obj_t res = mp_obj_new_str(clean.data ? clean.data : "", clean.len);
+    mpsh_buf_free(&clean);
+    return res;
+}
+
 /* Format stdout matching Xonsh's CommandPipeline.get_formatted_lines:
  * - Normalize \r\n -> \n and standalone \r -> \n
  * - If single line, strip trailing \n
@@ -1317,7 +1365,7 @@ static mp_obj_t format_xonsh_lines_str(const char *raw, size_t len) {
     if (single_line && out_len > 0 && norm.data[out_len - 1] == '\n') {
         out_len--;
     }
-    mp_obj_t res = mp_obj_new_str(norm.data ? norm.data : "", out_len);
+    mp_obj_t res = mpsh_new_str_utf8_safe(norm.data ? norm.data : "", out_len);
     mpsh_buf_free(&norm);
     return res;
 }
@@ -1335,7 +1383,7 @@ mp_obj_t mpsh_format_captured_stdout(const char *raw, size_t len, const char *de
                 if (slen > 0 && raw[start + slen - 1] == '\r') {
                     slen--;
                 }
-                mp_obj_list_append(list, mp_obj_new_str(raw + start, slen));
+                mp_obj_list_append(list, mpsh_new_str_utf8_safe(raw + start, slen));
                 start = i + 1;
             }
         }
@@ -1344,7 +1392,7 @@ mp_obj_t mpsh_format_captured_stdout(const char *raw, size_t len, const char *de
             if (slen > 0 && raw[start + slen - 1] == '\r') {
                 slen--;
             }
-            mp_obj_list_append(list, mp_obj_new_str(raw + start, slen));
+            mp_obj_list_append(list, mpsh_new_str_utf8_safe(raw + start, slen));
         }
         return list;
     }
@@ -1393,6 +1441,15 @@ static mp_obj_t cmd_pipeline_del(mp_obj_t self_in) {
         close(self->err_fd);
         self->err_fd = -1;
     }
+#ifndef _WIN32
+    if (!self->ended && self->last_pid > 0) {
+        waitpid(self->last_pid, NULL, WNOHANG);
+        if (self->pgid > 0) {
+            while (waitpid(-self->pgid, NULL, WNOHANG) > 0) {
+            }
+        }
+    }
+#endif
     mpsh_buf_free(&self->raw_out_buf);
     mpsh_buf_free(&self->raw_err_buf);
     return mp_const_none;
@@ -1469,16 +1526,16 @@ static mp_obj_t cmd_pipeline_getiter(mp_obj_t self_in, mp_obj_iter_buf_t *iter_b
                 mpsh_buf_init(&tmp);
                 mpsh_buf_append(&tmp, raw + start, slen - 1);
                 mpsh_buf_push(&tmp, '\n');
-                mp_obj_list_append(lines, mp_obj_new_str(tmp.data, tmp.len));
+                mp_obj_list_append(lines, mpsh_new_str_utf8_safe(tmp.data, tmp.len));
                 mpsh_buf_free(&tmp);
             } else {
-                mp_obj_list_append(lines, mp_obj_new_str(raw + start, slen + 1));
+                mp_obj_list_append(lines, mpsh_new_str_utf8_safe(raw + start, slen + 1));
             }
             start = i + 1;
         }
     }
     if (start < len) {
-        mp_obj_list_append(lines, mp_obj_new_str(raw + start, len - start));
+        mp_obj_list_append(lines, mpsh_new_str_utf8_safe(raw + start, len - start));
     }
     /* Note: strip trailing \n when single line or match xonsh line iteration; wait: in xonsh
      * `for line in !(ls):` yields lines with trailing \n (like file iteration) or stripped?
@@ -1511,7 +1568,7 @@ static void cmd_pipeline_attr(mp_obj_t self_in, qstr attr, mp_obj_t *dest) {
     }
     if (attr == MP_QSTR_err || attr == MP_QSTR_errors) {
         mpsh_cmd_pipeline_wait(self);
-        dest[0] = mp_obj_new_str(self->raw_err_buf.data ? self->raw_err_buf.data : "", self->raw_err_buf.len);
+        dest[0] = mpsh_new_str_utf8_safe(self->raw_err_buf.data ? self->raw_err_buf.data : "", self->raw_err_buf.len);
         return;
     }
     if (attr == MP_QSTR_raw_out) {
@@ -1785,7 +1842,7 @@ bool mpsh_is_alias(const char *name, size_t len) {
 
 bool mpsh_is_shell_builtin(const char *name, size_t len) {
     static const char *const builtins[] = {
-        "cd", "pushd", "popd", "dirs", "jobs", "fg", "bg",
+        "cd", "pushd", "popd", "dirs", "jobs", "fg", "bg", "kill",
         "export", "unset", "exit", "showcmd", "which", "history",
         "source-bash", "source_bash", "source", NULL
     };

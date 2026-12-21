@@ -1490,9 +1490,12 @@ static size_t transpile_subproc_body(const char *s, size_t len, size_t start,
                 continue;
             }
 
-            /* Plain unquoted text chunk */
+            /* Plain unquoted text chunk (if we reached here on a bare '$' or '@', treat it as literal) */
             mpsh_buf_t lit;
             mpsh_buf_init(&lit);
+            if (s[i] == '$' || s[i] == '@') {
+                mpsh_buf_push(&lit, s[i++]);
+            }
             while (i < len && s[i] != ' ' && s[i] != '\t' && s[i] != '\r' && s[i] != '\n' &&
                    s[i] != ';' && s[i] != '|' && s[i] != '&' && s[i] != '<' && s[i] != '>' &&
                    s[i] != '\'' && s[i] != '"' && s[i] != '$' && s[i] != '@') {

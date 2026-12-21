@@ -3,7 +3,7 @@
 # Runs all suites under tests/suites/ (or a filtered subset passed on the command line).
 #
 # Usage:
-#   ./tests/run_tests.sh                # run all 12 test suites
+#   ./tests/run_tests.sh                # run all 14 test suites
 #   ./tests/run_tests.sh scope globs    # run only suites matching 'scope' or 'globs'
 #   ./tests/run_tests.sh --list         # list available suites
 

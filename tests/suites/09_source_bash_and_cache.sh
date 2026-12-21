@@ -46,8 +46,9 @@ esac
 echo x >> "$TMP_WORK/bash_exec_count"
 
 export BASHRC_EDITOR="nvim"
+export BASHRC_COMPLEX_EQ="k1=v1=v2==end"
+export BASHRC_MULTILINE=$'first=1\nsecond=2\nthird==3'
 export PATH="/opt/bashrc_prepend/bin:\$PATH:/opt/bashrc_append/bin"
-__ NON_EXPORTED_PREFIX="pfx#"
 __local_prefix="pfx#"
 
 . "$TMP_WORK/sub_aliases.sh"
@@ -78,15 +79,16 @@ mkcd() {
 
 activate_proj() {
     export PROJ_MODE="\$1"
+    export PROJ_COMPLEX=$'alpha=1=2\nbeta=3=4'
 }
 EOF
-# Remove accidental space in mock_bashrc line if any
-sed -i '/^__ NON_EXPORTED_PREFIX=/d' "$TMP_WORK/mock_bashrc"
 
 # 1. Cold cache run: imports aliases, functions, non-exported state, PATH deltas, mkcd & export sync
 OUT1="$("$MPSH" --no-rc -DTMP_WORK="$TMP_WORK" <<'EOF'
 source-bash "$TMP_WORK/mock_bashrc"
 assert $BASHRC_EDITOR == "nvim"
+assert $BASHRC_COMPLEX_EQ == "k1=v1=v2==end"
+assert $BASHRC_MULTILINE == "first=1\nsecond=2\nthird==3"
 assert $PATH[0] == "/opt/bashrc_prepend/bin"
 assert "/opt/bashrc_append/bin" in $PATH
 assert "_priv_tag" not in aliases
@@ -103,6 +105,7 @@ assert $PWD == $TMP_WORK + "/created_by_mkcd"
 
 activate_proj turbo
 assert $PROJ_MODE == "turbo"
+assert $PROJ_COMPLEX == "alpha=1=2\nbeta=3=4"
 print("COLD_OK")
 EOF
 )"
@@ -113,6 +116,8 @@ eq "cold run spawned bash once" "$(wc -l < "$TMP_WORK/bash_exec_count" | tr -d '
 OUT2="$("$MPSH" --no-rc -DTMP_WORK="$TMP_WORK" <<'EOF'
 source-bash "$TMP_WORK/mock_bashrc"
 assert $BASHRC_EDITOR == "nvim"
+assert $BASHRC_COMPLEX_EQ == "k1=v1=v2==end"
+assert $BASHRC_MULTILINE == "first=1\nsecond=2\nthird==3"
 assert $(greet cached) == "hello_from_alias cached"
 assert $(fancy_fn hit ok) == "[hit] pfx#OK"
 print("WARM_OK")

@@ -110,6 +110,10 @@ void mpsh_restore_shell_signals(void) {
 }
 
 #ifndef _WIN32
+static void mpsh_sigchld_nop(int sig) {
+    (void)sig;
+}
+
 static void reset_child_signals(void) {
     signal(SIGINT, SIG_DFL);
     signal(SIGQUIT, SIG_DFL);
@@ -143,6 +147,15 @@ void mpsh_jobs_init(bool interactive) {
         mpsh_restore_shell_signals();
     }
 #else
+    /* Install no-op SIGCHLD handler with SA_RESTART so poll() in readline wakes immediately */
+    {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = mpsh_sigchld_nop;
+        sa.sa_flags = SA_RESTART;
+        sigemptyset(&sa.sa_mask);
+        sigaction(SIGCHLD, &sa, NULL);
+    }
     g_interactive_tty = interactive && isatty(g_tty_fd);
     if (g_interactive_tty) {
         /* Loop until we are in the foreground if launched as job-controlled shell */
@@ -200,11 +213,20 @@ static mpsh_job_t *job_find_by_id(int id) {
         return best;
     }
     for (int i = 0; i < MAX_JOBS; i++) {
-        if (g_jobs[i].state != JOB_UNUSED && g_jobs[i].id == id) {
+        if ((g_jobs[i].state == JOB_STOPPED || g_jobs[i].state == JOB_RUNNING) && g_jobs[i].id == id) {
             return &g_jobs[i];
         }
     }
     return NULL;
+}
+
+bool mpsh_jobs_has_active(void) {
+    for (int i = 0; i < MAX_JOBS; i++) {
+        if (g_jobs[i].state == JOB_RUNNING || g_jobs[i].state == JOB_STOPPED) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static void job_remove(mpsh_job_t *j) {
@@ -224,7 +246,8 @@ static void job_remove(mpsh_job_t *j) {
     }
 }
 
-void mpsh_jobs_reap_background(bool notify) {
+/* Reap exited background children from OS process table without emitting output */
+void mpsh_jobs_reap_async(void) {
 #ifdef _WIN32
     for (int i = 0; i < MAX_JOBS; i++) {
         if (g_jobs[i].state != JOB_RUNNING) {
@@ -236,14 +259,12 @@ void mpsh_jobs_reap_background(bool notify) {
                 DWORD code = 0;
                 GetExitCodeProcess(hProc, &code);
                 CloseHandle(hProc);
+                g_jobs[i].last_pid = 0;
                 g_jobs[i].exit_code = (int)code;
-                if (notify) {
-                    fprintf(stderr, "[%d]+  Done                    %s\n", g_jobs[i].id, g_jobs[i].cmd);
-                }
-                job_remove(&g_jobs[i]);
+                g_jobs[i].state = JOB_DONE;
             }
         } else {
-            job_remove(&g_jobs[i]);
+            g_jobs[i].state = JOB_DONE;
         }
     }
 #else
@@ -256,30 +277,31 @@ void mpsh_jobs_reap_background(bool notify) {
         if (w > 0) {
             if (WIFSTOPPED(status)) {
                 g_jobs[i].state = JOB_STOPPED;
-                if (notify) {
-                    fprintf(stderr, "[%d]+  Stopped                 %s\n", g_jobs[i].id, g_jobs[i].cmd);
-                }
             } else if (WIFEXITED(status) || WIFSIGNALED(status)) {
-                /* Check if any processes remain in pgid */
                 while (waitpid(-g_jobs[i].pgid, &status, WNOHANG) > 0) {
                 }
                 if (kill(-g_jobs[i].pgid, 0) < 0 && errno == ESRCH) {
                     g_jobs[i].state = JOB_DONE;
                     g_jobs[i].exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : (128 + WTERMSIG(status));
-                    if (notify) {
-                        fprintf(stderr, "[%d]+  Done                    %s\n", g_jobs[i].id, g_jobs[i].cmd);
-                    }
-                    job_remove(&g_jobs[i]);
                 }
             }
         } else if (w < 0 && errno == ECHILD) {
+            g_jobs[i].state = JOB_DONE;
+        }
+    }
+#endif
+}
+
+void mpsh_jobs_reap_background(bool notify) {
+    mpsh_jobs_reap_async();
+    for (int i = 0; i < MAX_JOBS; i++) {
+        if (g_jobs[i].state == JOB_DONE) {
             if (notify) {
                 fprintf(stderr, "[%d]+  Done                    %s\n", g_jobs[i].id, g_jobs[i].cmd);
             }
             job_remove(&g_jobs[i]);
         }
     }
-#endif
 }
 
 /* ==========================================================================
@@ -796,6 +818,136 @@ int mpsh_builtin_run(char **argv, size_t argc, int in_fd, int out_fd, int err_fd
         return 0;
     }
 
+    if (strcmp(cmd, "kill") == 0) {
+        if (argc < 2) {
+            fd_printf(err_fd, "kill: usage: kill [-s sigspec | -signum | -sigspec] pid | %%jobspec ...\n");
+            return 2;
+        }
+#ifndef _WIN32
+        int sig = SIGTERM;
+        size_t idx = 1;
+        if (idx < argc && argv[idx][0] == '-' && argv[idx][1] != '\0') {
+            const char *s = argv[idx] + 1;
+            if (strcmp(s, "l") == 0) {
+                fd_printf(out_fd, "HUP INT QUIT KILL TERM STOP TSTP CONT USR1 USR2\n");
+                return 0;
+            }
+            if (strcmp(s, "s") == 0) {
+                if (idx + 1 >= argc) {
+                    fd_printf(err_fd, "kill: -s: option requires an argument\n");
+                    return 2;
+                }
+                s = argv[++idx];
+                idx++;
+            } else if (strcmp(s, "-") == 0) {
+                idx++;
+                s = NULL;
+            } else if (isdigit((unsigned char)s[0]) || isalpha((unsigned char)s[0])) {
+                idx++;
+            } else {
+                s = NULL;
+            }
+            if (s != NULL) {
+                if (strncasecmp(s, "SIG", 3) == 0) {
+                    s += 3;
+                }
+                char *endp = NULL;
+                long num = strtol(s, &endp, 10);
+                if (endp && *endp == '\0' && num >= 0 && num < 65) {
+                    sig = (int)num;
+                } else if (strcasecmp(s, "TERM") == 0) sig = SIGTERM;
+                else if (strcasecmp(s, "KILL") == 0) sig = SIGKILL;
+                else if (strcasecmp(s, "INT") == 0)  sig = SIGINT;
+                else if (strcasecmp(s, "HUP") == 0)  sig = SIGHUP;
+                else if (strcasecmp(s, "QUIT") == 0) sig = SIGQUIT;
+                else if (strcasecmp(s, "STOP") == 0) sig = SIGSTOP;
+                else if (strcasecmp(s, "TSTP") == 0) sig = SIGTSTP;
+                else if (strcasecmp(s, "CONT") == 0) sig = SIGCONT;
+                else if (strcasecmp(s, "PIPE") == 0) sig = SIGPIPE;
+                else if (strcasecmp(s, "ALRM") == 0) sig = SIGALRM;
+#ifdef SIGUSR1
+                else if (strcasecmp(s, "USR1") == 0) sig = SIGUSR1;
+#endif
+#ifdef SIGUSR2
+                else if (strcasecmp(s, "USR2") == 0) sig = SIGUSR2;
+#endif
+                else {
+                    fd_printf(err_fd, "kill: %s: invalid signal specification\n", s);
+                    return 2;
+                }
+            }
+        }
+        if (idx >= argc) {
+            fd_printf(err_fd, "kill: usage: kill [-s sigspec | -signum | -sigspec] pid | %%jobspec ...\n");
+            return 2;
+        }
+        mpsh_jobs_reap_async();
+        int rc = 0;
+        for (; idx < argc; idx++) {
+            const char *t = argv[idx];
+            if (t[0] == '%') {
+                int jid = 0;
+                if (t[1] != '\0' && t[1] != '+' && t[1] != '%') {
+                    char *endp = NULL;
+                    long v = strtol(t + 1, &endp, 10);
+                    if (!endp || *endp != '\0' || v <= 0) {
+                        fd_printf(err_fd, "kill: %s: no such job\n", t);
+                        rc = 1;
+                        continue;
+                    }
+                    jid = (int)v;
+                }
+                mpsh_job_t *j = job_find_by_id(jid);
+                if (!j) {
+                    fd_printf(err_fd, "kill: %s: no such job\n", t);
+                    rc = 1;
+                    continue;
+                }
+                bool was_stopped = (j->state == JOB_STOPPED);
+                if (kill(-j->pgid, sig) < 0) {
+                    fd_printf(err_fd, "kill: %s: %s\n", t, strerror(errno));
+                    rc = 1;
+                } else if (was_stopped && (sig == SIGTERM || sig == SIGHUP || sig == SIGINT)) {
+                    kill(-j->pgid, SIGCONT);
+                }
+            } else {
+                char *endp = NULL;
+                long pid_val = strtol(t, &endp, 10);
+                if (!endp || *endp != '\0') {
+                    fd_printf(err_fd, "kill: %s: arguments must be process or job IDs\n", t);
+                    rc = 1;
+                    continue;
+                }
+                if (kill((pid_t)pid_val, sig) < 0) {
+                    fd_printf(err_fd, "kill: (%ld) - %s\n", pid_val, strerror(errno));
+                    rc = 1;
+                }
+            }
+        }
+        return rc;
+#else
+        int rc = 0;
+        for (size_t idx = 1; idx < argc; idx++) {
+            const char *t = argv[idx];
+            if (t[0] == '-' && t[1] != '\0') {
+                continue;
+            }
+            if (t[0] == '%') {
+                int jid = (t[1] && t[1] != '+' && t[1] != '%') ? atoi(t + 1) : 0;
+                mpsh_job_t *j = job_find_by_id(jid);
+                if (!j || j->last_pid <= 0) {
+                    fd_printf(err_fd, "kill: %s: no such job\n", t);
+                    rc = 1;
+                } else if (!TerminateProcess((HANDLE)(intptr_t)j->last_pid, 1)) {
+                    fd_printf(err_fd, "kill: %s: failed to terminate\n", t);
+                    rc = 1;
+                }
+            }
+        }
+        return rc;
+#endif
+    }
+
     if (strcmp(cmd, "export") == 0) {
         for (size_t i = 1; i < argc; i++) {
             const char *eq = strchr(argv[i], '=');
@@ -1238,7 +1390,7 @@ static bool apply_redirs_to_fds(const mpsh_stage_t *st, int *in_fd, int *out_fd,
             case MPSH_REDIR_IN:
                 fd = open(r->target, O_RDONLY);
                 if (fd < 0) {
-                    fprintf(stderr, "mpsh: %s: %s\n", r->target, strerror(errno));
+                    fd_printf(*err_fd, "mpsh: %s: %s\n", r->target, strerror(errno));
                     return false;
                 }
                 opened_fds[(*n_opened)++] = fd;
@@ -1249,7 +1401,7 @@ static bool apply_redirs_to_fds(const mpsh_stage_t *st, int *in_fd, int *out_fd,
                 int flags = O_WRONLY | O_CREAT | (r->kind == MPSH_REDIR_OUT_APPEND ? O_APPEND : O_TRUNC);
                 fd = open(r->target, flags, 0666);
                 if (fd < 0) {
-                    fprintf(stderr, "mpsh: %s: %s\n", r->target, strerror(errno));
+                    fd_printf(*err_fd, "mpsh: %s: %s\n", r->target, strerror(errno));
                     return false;
                 }
                 opened_fds[(*n_opened)++] = fd;
@@ -1261,7 +1413,7 @@ static bool apply_redirs_to_fds(const mpsh_stage_t *st, int *in_fd, int *out_fd,
                 int flags = O_WRONLY | O_CREAT | (r->kind == MPSH_REDIR_ERR_APPEND ? O_APPEND : O_TRUNC);
                 fd = open(r->target, flags, 0666);
                 if (fd < 0) {
-                    fprintf(stderr, "mpsh: %s: %s\n", r->target, strerror(errno));
+                    fd_printf(*err_fd, "mpsh: %s: %s\n", r->target, strerror(errno));
                     return false;
                 }
                 opened_fds[(*n_opened)++] = fd;
@@ -1273,7 +1425,7 @@ static bool apply_redirs_to_fds(const mpsh_stage_t *st, int *in_fd, int *out_fd,
                 int flags = O_WRONLY | O_CREAT | (r->kind == MPSH_REDIR_ALL_APPEND ? O_APPEND : O_TRUNC);
                 fd = open(r->target, flags, 0666);
                 if (fd < 0) {
-                    fprintf(stderr, "mpsh: %s: %s\n", r->target, strerror(errno));
+                    fd_printf(*err_fd, "mpsh: %s: %s\n", r->target, strerror(errno));
                     return false;
                 }
                 opened_fds[(*n_opened)++] = fd;
@@ -2010,10 +2162,28 @@ static int execute_pipeline(mpsh_pipeline_t *pl, mpsh_subproc_mode_t mode,
                 err_fd = final_err_pipe[1];
             }
 
-            int opened[32];
+            int opened[36];
             size_t n_opened = 0;
             if (!apply_redirs_to_fds(st, &in_fd, &out_fd, &err_fd, opened, &n_opened)) {
                 _exit(1);
+            }
+
+            /* Preserve original STDOUT/STDERR if referenced by an earlier dup redir (e.g. `2>&1 > file`) */
+            if (out_fd != STDOUT_FILENO && (in_fd == STDOUT_FILENO || err_fd == STDOUT_FILENO)) {
+                int saved_out = dup(STDOUT_FILENO);
+                if (saved_out >= 0) {
+                    if (in_fd == STDOUT_FILENO) in_fd = saved_out;
+                    if (err_fd == STDOUT_FILENO) err_fd = saved_out;
+                    opened[n_opened++] = saved_out;
+                }
+            }
+            if (err_fd != STDERR_FILENO && (in_fd == STDERR_FILENO || out_fd == STDERR_FILENO)) {
+                int saved_err = dup(STDERR_FILENO);
+                if (saved_err >= 0) {
+                    if (in_fd == STDERR_FILENO) in_fd = saved_err;
+                    if (out_fd == STDERR_FILENO) out_fd = saved_err;
+                    opened[n_opened++] = saved_err;
+                }
             }
 
             if (in_fd != STDIN_FILENO) {
@@ -2475,13 +2645,14 @@ int mpsh_exec_pure_shell_line(const char *line) {
 
     bool has_pending_redir = false;
     mpsh_redir_kind_t pending_redir_kind = MPSH_REDIR_OUT_TRUNC;
+    const char *syntax_err = NULL;
 
     size_t i = 0;
     size_t len = strlen(line);
     mpsh_buf_t word;
     mpsh_buf_init(&word);
 
-    while (i < len) {
+    while (i < len && !syntax_err) {
         while (i < len && (line[i] == ' ' || line[i] == '\t' || line[i] == '\r' || line[i] == '\n')) {
             i++;
         }
@@ -2490,21 +2661,28 @@ int mpsh_exec_pure_shell_line(const char *line) {
         }
 
         /* Subshell (...) at start of stage */
-        if (line[i] == '(' && cur_stage->argc == 0 && cur_stage->subshell_code == NULL) {
+        if (line[i] == '(' && cur_stage->argc == 0 && cur_stage->subshell_code == NULL && !has_pending_redir) {
             size_t start = i + 1;
             int depth = 1;
             i++;
             while (i < len && depth > 0) {
                 if (line[i] == '\'' || line[i] == '"') {
                     char q = line[i++];
-                    while (i < len && line[i] != q) {
+                    bool qclosed = false;
+                    while (i < len) {
+                        if (line[i] == q) {
+                            qclosed = true;
+                            i++;
+                            break;
+                        }
                         if (q == '"' && line[i] == '\\' && i + 1 < len) {
                             i++;
                         }
                         i++;
                     }
-                    if (i < len) {
-                        i++;
+                    if (!qclosed) {
+                        syntax_err = "unterminated quoted string in subshell";
+                        break;
                     }
                     continue;
                 }
@@ -2518,6 +2696,13 @@ int mpsh_exec_pure_shell_line(const char *line) {
                 }
                 i++;
             }
+            if (syntax_err) {
+                break;
+            }
+            if (depth != 0) {
+                syntax_err = "unclosed subshell '('";
+                break;
+            }
             cur_stage->subshell_code = strndup(line + start, i - start);
             if (i < len && line[i] == ')') {
                 i++;
@@ -2529,18 +2714,34 @@ int mpsh_exec_pure_shell_line(const char *line) {
         char op_buf[16];
         size_t oplen = match_shell_op(line, i, op_buf, sizeof(op_buf));
         if (oplen > 0) {
+            if (has_pending_redir) {
+                syntax_err = "expected filename after redirection";
+                break;
+            }
             i += oplen;
             if (strcmp(op_buf, "|") == 0) {
+                if (cur_stage->argc == 0 && cur_stage->subshell_code == NULL && cur_stage->n_redirs == 0) {
+                    syntax_err = "unexpected token '|'";
+                    break;
+                }
                 cur_stage = pipeline_add_stage(cur_pipe);
                 continue;
             }
             if (strcmp(op_buf, "&&") == 0) {
+                if (cur_stage->argc == 0 && cur_stage->subshell_code == NULL && cur_stage->n_redirs == 0) {
+                    syntax_err = "unexpected token '&&'";
+                    break;
+                }
                 cur_pipe->next_conn = MPSH_CONN_AND;
                 cur_pipe = chain_add_pipeline(&chain);
                 cur_stage = pipeline_add_stage(cur_pipe);
                 continue;
             }
             if (strcmp(op_buf, "||") == 0) {
+                if (cur_stage->argc == 0 && cur_stage->subshell_code == NULL && cur_stage->n_redirs == 0) {
+                    syntax_err = "unexpected token '||'";
+                    break;
+                }
                 cur_pipe->next_conn = MPSH_CONN_OR;
                 cur_pipe = chain_add_pipeline(&chain);
                 cur_stage = pipeline_add_stage(cur_pipe);
@@ -2606,14 +2807,21 @@ int mpsh_exec_pure_shell_line(const char *line) {
                     while (i < len && line[i] != ' ' && line[i] != '\t' && line[i] != '\n') {
                         if (line[i] == '\'' || line[i] == '"') {
                             char q = line[i++];
-                            while (i < len && line[i] != q) {
+                            bool qclosed = false;
+                            while (i < len) {
+                                if (line[i] == q) {
+                                    qclosed = true;
+                                    i++;
+                                    break;
+                                }
                                 if (q == '"' && line[i] == '\\' && i + 1 < len) {
                                     i++;
                                 }
                                 mpsh_buf_push(&word, line[i++]);
                             }
-                            if (i < len) {
-                                i++;
+                            if (!qclosed) {
+                                syntax_err = "unterminated quoted string";
+                                break;
                             }
                         } else if (line[i] == '$' && (isalpha((unsigned char)line[i + 1]) || line[i + 1] == '_')) {
                             size_t vs = i + 1, ve = vs;
@@ -2625,6 +2833,10 @@ int mpsh_exec_pure_shell_line(const char *line) {
                         } else {
                             mpsh_buf_push(&word, line[i++]);
                         }
+                    }
+                    if (syntax_err) {
+                        free(key);
+                        break;
                     }
                     /* If no command follows on line, treat KEY=VAL / $KEY=VAL as session env assignment */
                     size_t peek = i;
@@ -2676,11 +2888,20 @@ int mpsh_exec_pure_shell_line(const char *line) {
                 }
                 if (i < len && line[i] == q) {
                     i++;
+                } else {
+                    syntax_err = "unterminated quoted string";
+                    break;
                 }
             } else if (line[i] == '\'' || line[i] == '"') {
                 had_quotes = true;
                 char q = line[i++];
-                while (i < len && line[i] != q) {
+                bool qclosed = false;
+                while (i < len) {
+                    if (line[i] == q) {
+                        qclosed = true;
+                        i++;
+                        break;
+                    }
                     if (line[i] == '\\' && i + 1 < len &&
                         (line[i + 1] == q || line[i + 1] == '\\' || (q == '"' && line[i + 1] == '$'))) {
                         i++;
@@ -2716,8 +2937,9 @@ int mpsh_exec_pure_shell_line(const char *line) {
                     }
                     mpsh_buf_push(&word, line[i++]);
                 }
-                if (i < len && line[i] == q) {
-                    i++;
+                if (!qclosed) {
+                    syntax_err = "unterminated quoted string";
+                    break;
                 }
             } else if (line[i] == '\\' && i + 1 < len) {
                 had_quotes = true;
@@ -2782,6 +3004,31 @@ int mpsh_exec_pure_shell_line(const char *line) {
     }
 
     mpsh_buf_free(&word);
+
+    if (!syntax_err && has_pending_redir) {
+        syntax_err = "expected filename after redirection";
+    }
+    if (!syntax_err && chain.n_pipes > 0) {
+        mpsh_pipeline_t *lp = &chain.pipes[chain.n_pipes - 1];
+        if (lp->n_stages > 0) {
+            mpsh_stage_t *ls = &lp->stages[lp->n_stages - 1];
+            if ((lp->n_stages > 1 || (chain.n_pipes > 1 &&
+                 (chain.pipes[chain.n_pipes - 2].next_conn == MPSH_CONN_AND ||
+                  chain.pipes[chain.n_pipes - 2].next_conn == MPSH_CONN_OR))) &&
+                ls->argc == 0 && ls->subshell_code == NULL && ls->n_redirs == 0) {
+                syntax_err = "unexpected end of command";
+            }
+        }
+    }
+    if (syntax_err) {
+        fprintf(stderr, "mpsh: syntax error: %s\n", syntax_err);
+        chain_free(&chain);
+        mp_obj_t err_pobj = mpsh_cmd_pipeline_new(
+            0, 0, -1, -1, true, 2, NULL, 0, syntax_err, strlen(syntax_err),
+            mp_obj_new_list(0, NULL), false);
+        mpsh_rt_set_lastcmd(err_pobj);
+        return 2;
+    }
 
     mp_obj_t last_pobj = mp_const_none;
     bool raise_en = mpsh_env_get_bool(MP_QSTR_RAISE_SUBPROC_ERROR, false) ||
@@ -2889,8 +3136,9 @@ mp_obj_t mpsh_exec_subproc_spec(mp_obj_t spec, mpsh_subproc_mode_t mode) {
     mpsh_stage_t *cur_stage = pipeline_add_stage(cur_pipe);
     bool has_pending_redir = false;
     mpsh_redir_kind_t pending_redir_kind = MPSH_REDIR_OUT_TRUNC;
+    const char *syntax_err = NULL;
 
-    for (size_t i = 0; i < n_items; i++) {
+    for (size_t i = 0; i < n_items && !syntax_err; i++) {
         mp_obj_t it = items[i];
 
         /* 1. Tuple item: either (None, op_str[, extra]) control op OR (True, glob_word) */
@@ -2900,13 +3148,32 @@ mp_obj_t mpsh_exec_subproc_spec(mp_obj_t spec, mpsh_subproc_mode_t mode) {
             mp_obj_tuple_get(it, &tlen, &titems);
             if (tlen >= 2 && titems[0] == mp_const_none) {
                 const char *op = mp_obj_str_get_str(titems[1]);
+                if (has_pending_redir) {
+                    syntax_err = "expected filename after redirection";
+                    break;
+                }
                 if (strcmp(op, "|") == 0) {
+                    if (cur_stage->argc == 0 && cur_stage->subshell_code == NULL &&
+                        cur_stage->callable_alias == MP_OBJ_NULL && cur_stage->n_redirs == 0) {
+                        syntax_err = "unexpected token '|'";
+                        break;
+                    }
                     cur_stage = pipeline_add_stage(cur_pipe);
                 } else if (strcmp(op, "&&") == 0) {
+                    if (cur_stage->argc == 0 && cur_stage->subshell_code == NULL &&
+                        cur_stage->callable_alias == MP_OBJ_NULL && cur_stage->n_redirs == 0) {
+                        syntax_err = "unexpected token '&&'";
+                        break;
+                    }
                     cur_pipe->next_conn = MPSH_CONN_AND;
                     cur_pipe = chain_add_pipeline(&chain);
                     cur_stage = pipeline_add_stage(cur_pipe);
                 } else if (strcmp(op, "||") == 0) {
+                    if (cur_stage->argc == 0 && cur_stage->subshell_code == NULL &&
+                        cur_stage->callable_alias == MP_OBJ_NULL && cur_stage->n_redirs == 0) {
+                        syntax_err = "unexpected token '||'";
+                        break;
+                    }
                     cur_pipe->next_conn = MPSH_CONN_OR;
                     cur_pipe = chain_add_pipeline(&chain);
                     cur_stage = pipeline_add_stage(cur_pipe);
@@ -3095,9 +3362,41 @@ mp_obj_t mpsh_exec_subproc_spec(mp_obj_t spec, mpsh_subproc_mode_t mode) {
         mpsh_buf_free(&sb);
     }
 
+    if (!syntax_err && has_pending_redir) {
+        syntax_err = "expected filename after redirection";
+    }
+    if (!syntax_err && chain.n_pipes > 0) {
+        mpsh_pipeline_t *lp = &chain.pipes[chain.n_pipes - 1];
+        if (lp->n_stages > 0) {
+            mpsh_stage_t *ls = &lp->stages[lp->n_stages - 1];
+            if ((lp->n_stages > 1 || (chain.n_pipes > 1 &&
+                 (chain.pipes[chain.n_pipes - 2].next_conn == MPSH_CONN_AND ||
+                  chain.pipes[chain.n_pipes - 2].next_conn == MPSH_CONN_OR))) &&
+                ls->argc == 0 && ls->subshell_code == NULL &&
+                ls->callable_alias == MP_OBJ_NULL && ls->n_redirs == 0) {
+                syntax_err = "unexpected end of command";
+            }
+        }
+    }
+
     mp_obj_t pobj = mp_const_none;
-    int rc = execute_chain(&chain, mode, false, &pobj);
-    chain_free(&chain);
+    int rc = 0;
+    if (syntax_err) {
+        chain_free(&chain);
+        char emsg[128];
+        int elen = snprintf(emsg, sizeof(emsg), "mpsh: syntax error: %s\n", syntax_err);
+        if (mode != MPSH_SUBPROC_CAPTURE_OBJ) {
+            fprintf(stderr, "%s", emsg);
+        }
+        rc = 2;
+        pobj = mpsh_cmd_pipeline_new(
+            0, 0, -1, -1, true, 2, NULL, 0,
+            emsg, elen > 0 ? (size_t)elen : 0,
+            mp_obj_new_list(0, NULL), mode == MPSH_SUBPROC_CAPTURE_OBJ);
+    } else {
+        rc = execute_chain(&chain, mode, false, &pobj);
+        chain_free(&chain);
+    }
 
     if (mode == MPSH_SUBPROC_STATEMENT || mode == MPSH_SUBPROC_HIDDEN_OBJ) {
         if (pobj != mp_const_none) {

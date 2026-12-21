@@ -51,7 +51,7 @@ contains "hybrid \$(cmd) rewrites to __sh_cap" \
     "$("$MPSH" --dump-transpile 'x = $(ls src)')" "__sh_cap("
 
 # 2. --version, --help, -X heapsize, -DNAME=VAL, -DFLAG
-contains "--version prints mpsh version banner" "$("$MPSH" --version)" "mpsh 0.1.0"
+contains "--version prints mpsh version banner" "$("$MPSH" --version)" "mpsh 0.2.0"
 contains "--help prints usage summary" "$("$MPSH" --help)" "usage:"
 eq "-DKEY=VAL and bare -DFLAG populate @.env" \
     "$("$MPSH" --no-rc -DENV_MODE=staging -DFEATURE_X -c 'print($ENV_MODE, $FEATURE_X)')" \
@@ -109,6 +109,125 @@ eq "script ending in Python statement after failed command exits 0" "$?" "0"
 
 "$MPSH" --no-rc "$TMP_WORK/no_such_script.xsh" 2>/dev/null
 eq "missing script file exits with status 2" "$?" "2"
+
+# 6. Startup & RC Loading (~/.mpshrc, ~/.mpshrc.xsh, --no-rc, --rc, and error resilience)
+RC_HOME="$TMP_WORK/rc_home_normal"
+mkdir -p "$RC_HOME"
+cat > "$RC_HOME/.mpshrc" <<'EOF'
+$FROM_MPSHRC = "loaded_home_rc"
+aliases["rc_greet"] = "echo RC_ALIAS_OK"
+EOF
+
+cat > "$TMP_WORK/check_rc.xsh" <<'EOF'
+print("FROM_MPSHRC" in @.env)
+EOF
+
+eq "non-interactive -c does not load ~/.mpshrc" \
+    "$(HOME="$RC_HOME" "$MPSH" -c 'print("FROM_MPSHRC" in @.env)')" "False"
+eq "non-interactive script execution does not load ~/.mpshrc" \
+    "$(HOME="$RC_HOME" "$MPSH" "$TMP_WORK/check_rc.xsh")" "False"
+eq "non-interactive piped stdin does not load ~/.mpshrc" \
+    "$(HOME="$RC_HOME" "$MPSH" <<< 'print("FROM_MPSHRC" in @.env)')" "False"
+
+run_pty_rc_probe() {
+    local home_dir="$1"
+    shift
+    HOME="$home_dir" MPSH_BIN="$MPSH" python3 - "$@" <<'PY'
+import fcntl, os, pty, select, subprocess, sys, termios, time
+
+mpsh = os.environ["MPSH_BIN"]
+cmd_to_run = sys.argv[1]
+extra_args = sys.argv[2:]
+
+master, slave = pty.openpty()
+def setup():
+    os.setsid()
+    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+
+proc = subprocess.Popen(
+    [mpsh] + extra_args,
+    stdin=slave, stdout=slave, stderr=slave,
+    preexec_fn=setup, close_fds=True,
+)
+os.close(slave)
+
+def drain_until(marker: bytes, timeout: float = 4.0) -> bytes:
+    buf = b""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        r, _, _ = select.select([master], [], [], 0.03)
+        if r:
+            try:
+                chunk = os.read(master, 4096)
+                if not chunk:
+                    break
+                buf += chunk
+                if marker in buf:
+                    break
+            except OSError:
+                break
+    return buf
+
+PROMPT = b"@\x1b[0m "
+boot_out = drain_until(PROMPT)
+os.write(master, (cmd_to_run + "\r").encode())
+cmd_out = drain_until(PROMPT)
+os.write(master, b"\x04")
+proc.wait(timeout=3.0)
+os.close(master)
+sys.stdout.write((boot_out + b"\n---CMD---\n" + cmd_out).decode("utf-8", "replace"))
+PY
+}
+
+PTY_RC_NORMAL="$(run_pty_rc_probe "$RC_HOME" 'print($FROM_MPSHRC, $(rc_greet))')"
+contains "interactive startup loads ~/.mpshrc env and aliases" "$PTY_RC_NORMAL" "loaded_home_rc"
+contains "interactive startup executes alias defined in ~/.mpshrc" "$PTY_RC_NORMAL" "RC_ALIAS_OK"
+
+PTY_NO_RC="$(run_pty_rc_probe "$RC_HOME" 'print("NO_RC_CHECK=" + str("FROM_MPSHRC" in @.env))' --no-rc)"
+contains "interactive startup with --no-rc skips ~/.mpshrc" "$PTY_NO_RC" "NO_RC_CHECK=False"
+
+RC_XSH_HOME="$TMP_WORK/rc_home_xsh"
+mkdir -p "$RC_XSH_HOME"
+cat > "$RC_XSH_HOME/.mpshrc.xsh" <<'EOF'
+$FROM_MPSHRC_XSH = "xsh_fallback_ok"
+EOF
+PTY_RC_XSH="$(run_pty_rc_probe "$RC_XSH_HOME" 'print($FROM_MPSHRC_XSH)')"
+contains "interactive startup falls back to ~/.mpshrc.xsh" "$PTY_RC_XSH" "xsh_fallback_ok"
+
+cat > "$TMP_WORK/custom_rc.xsh" <<'EOF'
+$CUSTOM_RC_VAR = "custom_rc_loaded"
+EOF
+eq "--rc <path> loads custom RC file for -c" \
+    "$(HOME="$RC_HOME" "$MPSH" --rc "$TMP_WORK/custom_rc.xsh" -c 'print($CUSTOM_RC_VAR, "FROM_MPSHRC" in @.env)')" \
+    "custom_rc_loaded False"
+eq "--rc=<path> loads custom RC file" \
+    "$(HOME="$RC_HOME" "$MPSH" --rc="$TMP_WORK/custom_rc.xsh" -c 'print($CUSTOM_RC_VAR)')" \
+    "custom_rc_loaded"
+PTY_CUSTOM_RC="$(run_pty_rc_probe "$RC_HOME" 'print($CUSTOM_RC_VAR, "FROM_MPSHRC" in @.env)' --rc "$TMP_WORK/custom_rc.xsh")"
+contains "interactive --rc <path> overrides ~/.mpshrc" "$PTY_CUSTOM_RC" "custom_rc_loaded False"
+
+# Runtime error inside ~/.mpshrc prints diagnostic and drops into working REPL
+RC_RTERR_HOME="$TMP_WORK/rc_home_rterr"
+mkdir -p "$RC_RTERR_HOME"
+cat > "$RC_RTERR_HOME/.mpshrc" <<'EOF'
+$SURVIVED_BEFORE_ERR = "before_boom"
+1 / 0
+$AFTER_ERR = "never_reached"
+EOF
+PTY_RC_RTERR="$(run_pty_rc_probe "$RC_RTERR_HOME" 'print("REPL_RTERR_OK", $SURVIVED_BEFORE_ERR, "AFTER_ERR" in @.env)')"
+contains "runtime error in ~/.mpshrc prints ZeroDivisionError diagnostic" "$PTY_RC_RTERR" "ZeroDivisionError"
+contains "runtime error in ~/.mpshrc still drops into working REPL" "$PTY_RC_RTERR" "REPL_RTERR_OK before_boom False"
+
+# Syntax error inside ~/.mpshrc prints diagnostic and drops into working REPL
+RC_SYNERR_HOME="$TMP_WORK/rc_home_synerr"
+mkdir -p "$RC_SYNERR_HOME"
+cat > "$RC_SYNERR_HOME/.mpshrc" <<'EOF'
+def broken_rc_func(:
+    pass
+EOF
+PTY_RC_SYNERR="$(run_pty_rc_probe "$RC_SYNERR_HOME" 'echo REPL_AFTER_SYNTAX_ERR_OK')"
+contains "syntax error in ~/.mpshrc prints SyntaxError diagnostic" "$PTY_RC_SYNERR" "SyntaxError"
+contains "syntax error in ~/.mpshrc still drops into working REPL" "$PTY_RC_SYNERR" "REPL_AFTER_SYNTAX_ERR_OK"
 
 echo "__SUITE_SUMMARY__ $PASSED $FAILED"
 [[ $FAILED -eq 0 ]]

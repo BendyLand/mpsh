@@ -34,9 +34,9 @@ eq("iterating over !(cmd) yields stdout lines", iter_lines, ["row1", "row2", "ro
 
 # 3. Non-blocking !(cmd) behavior
 t0 = time.time()
-bg_pipe = !(sleep 0.25)
+bg_pipe = !(sleep 0.6)
 launch_dt = time.time() - t0
-ok("!(sleep 0.25) launches non-blockingly (<0.18s)", launch_dt < 0.18, f"took {launch_dt}s")
+ok("!(sleep 0.6) launches non-blockingly (<0.3s)", launch_dt < 0.3, f"took {launch_dt}s")
 eq("bg_pipe.rtn waits and returns 0", bg_pipe.rtn, 0)
 
 # 4. ![cmd] hidden object capture & logical && / || chaining in Python mode

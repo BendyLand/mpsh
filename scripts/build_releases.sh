@@ -27,7 +27,7 @@ fi
 
 # Extract default version from src/mpconfigvariant.h if VERSION is not overridden
 DEFAULT_VERSION="$(sed -n 's/^#define MICROPY_BANNER_NAME_AND_VERSION "mpsh \([^ ]*\).*/\1/p' src/mpconfigvariant.h | head -n 1)"
-VERSION="${VERSION:-${DEFAULT_VERSION:-0.1.0}}"
+VERSION="${VERSION:-${DEFAULT_VERSION:-0.2.0}}"
 OUT_DIR="${OUT_DIR:-$ROOT_DIR/dist}"
 BUILD_ROOT="${BUILD_ROOT:-$ROOT_DIR/build}"
 JOBS="${JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)}"

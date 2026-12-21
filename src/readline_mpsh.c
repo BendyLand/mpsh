@@ -1,10 +1,15 @@
 #define _GNU_SOURCE
 #include <ctype.h>
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+#ifndef _WIN32
+#include <poll.h>
+#endif
 
 #include "py/mpstate.h"
 #include "py/repl.h"
@@ -26,6 +31,10 @@ typedef struct {
     int escape_seq;
     int hist_cur;
     size_t cursor_pos;
+    size_t cursor_col;          /* Current visual terminal column relative to prompt end */
+    byte utf8_buf[4];           /* Pending multi-byte UTF-8 sequence accumulator */
+    size_t utf8_len;
+    size_t utf8_expect;
     char escape_param_buf[16];
     size_t escape_param_len;
     char last_nl;
@@ -73,19 +82,26 @@ static void erase_from_cursor(void) {
 
 /* Redraw current line after replacing/modifying starting at `from_pos`, ending cursor at `new_cursor_pos` */
 static void redraw_line_region(size_t old_cursor_pos, size_t from_pos, size_t new_cursor_pos) {
-    if (old_cursor_pos > from_pos) {
-        move_cursor_back(old_cursor_pos - from_pos);
-    } else if (from_pos > old_cursor_pos) {
-        mp_hal_stdout_tx_strn(rl.line->buf + old_cursor_pos, from_pos - old_cursor_pos);
+    (void)old_cursor_pos;
+    size_t from_col = mpsh_utf8_cols(rl.line->buf + rl.orig_line_len, from_pos - rl.orig_line_len);
+    if (rl.cursor_col > from_col) {
+        move_cursor_back(rl.cursor_col - from_col);
+    } else if (from_col > rl.cursor_col) {
+        /* Advance forward visually by reprinting up to from_pos from start */
+        move_cursor_back(rl.cursor_col);
+        mp_hal_stdout_tx_strn(rl.line->buf + rl.orig_line_len, from_pos - rl.orig_line_len);
     }
     erase_from_cursor();
     if (rl.line->len > from_pos) {
         mp_hal_stdout_tx_strn(rl.line->buf + from_pos, rl.line->len - from_pos);
     }
-    if (rl.line->len > new_cursor_pos) {
-        move_cursor_back(rl.line->len - new_cursor_pos);
+    size_t end_col = mpsh_utf8_cols(rl.line->buf + rl.orig_line_len, rl.line->len - rl.orig_line_len);
+    size_t new_col = mpsh_utf8_cols(rl.line->buf + rl.orig_line_len, new_cursor_pos - rl.orig_line_len);
+    if (end_col > new_col) {
+        move_cursor_back(end_col - new_col);
     }
     rl.cursor_pos = new_cursor_pos;
+    rl.cursor_col = new_col;
 }
 
 /* Full prompt + current line redraw (used after printing completion grid or Ctrl-L) */
@@ -98,13 +114,16 @@ static void redraw_full_prompt_and_line(void) {
         mp_hal_stdout_tx_strn(rl.line->buf + rl.orig_line_len, cur_len);
     }
     erase_from_cursor();
-    if (rl.line->len > rl.cursor_pos) {
-        move_cursor_back(rl.line->len - rl.cursor_pos);
+    size_t end_col = mpsh_utf8_cols(rl.line->buf + rl.orig_line_len, cur_len);
+    rl.cursor_col = mpsh_utf8_cols(rl.line->buf + rl.orig_line_len, rl.cursor_pos - rl.orig_line_len);
+    if (end_col > rl.cursor_col) {
+        move_cursor_back(end_col - rl.cursor_col);
     }
 }
 
 static bool is_word_char(char c) {
-    return isalnum((unsigned char)c) || c == '_';
+    unsigned char uc = (unsigned char)c;
+    return isalnum(uc) || uc == '_' || uc >= 0x80;
 }
 
 static size_t count_word_move(bool forward) {
@@ -252,6 +271,7 @@ static void handle_tab_completion(void) {
     if (lcp_len > orig_tok_len) {
         replace_buffer_range(abs_rep_start, old_cursor, first, lcp_len);
         rl.cursor_pos = abs_rep_start + lcp_len;
+        rl.cursor_col = mpsh_utf8_cols(rl.line->buf + rl.orig_line_len, rl.cursor_pos - rl.orig_line_len);
     }
 
     /* Move cursor to end of current text before printing newline + grid */
@@ -284,19 +304,49 @@ static void apply_history_entry(const char *text) {
 int readline_process_char(int c) {
     size_t old_cursor = rl.cursor_pos;
 
+    /* Accumulate multi-byte UTF-8 codepoint bytes before inserting & redrawing atomically */
+    if (rl.escape_seq == ESEQ_NONE && rl.utf8_expect > 0) {
+        if ((c & 0xc0) == 0x80) {
+            rl.utf8_buf[rl.utf8_len++] = (byte)c;
+            if (rl.utf8_len == rl.utf8_expect) {
+                size_t n = rl.utf8_len;
+                for (size_t i = 0; i < n; i++) {
+                    vstr_ins_byte(rl.line, old_cursor + i, rl.utf8_buf[i]);
+                }
+                rl.utf8_len = 0;
+                rl.utf8_expect = 0;
+                redraw_line_region(old_cursor, old_cursor, old_cursor + n);
+            }
+            return -1;
+        }
+        /* Incomplete UTF-8 prefix interrupted by non-continuation byte: flush raw bytes first */
+        size_t n = rl.utf8_len;
+        for (size_t i = 0; i < n; i++) {
+            vstr_ins_byte(rl.line, old_cursor + i, rl.utf8_buf[i]);
+        }
+        rl.utf8_len = 0;
+        rl.utf8_expect = 0;
+        redraw_line_region(old_cursor, old_cursor, old_cursor + n);
+        old_cursor = rl.cursor_pos;
+    }
+
     if (rl.escape_seq == ESEQ_NONE) {
         if (CHAR_CTRL_A <= c && c <= CHAR_CTRL_E && vstr_len(rl.line) == rl.orig_line_len) {
             return c;
         }
         if (c == CHAR_CTRL_A) {
-            move_cursor_back(rl.cursor_pos - rl.orig_line_len);
+            move_cursor_back(rl.cursor_col);
             rl.cursor_pos = rl.orig_line_len;
+            rl.cursor_col = 0;
             return -1;
         }
         if (c == CHAR_CTRL_B) {
             if (rl.cursor_pos > rl.orig_line_len) {
-                move_cursor_back(1);
-                rl.cursor_pos--;
+                size_t step = mpsh_utf8_prev_char_len(rl.line->buf, rl.cursor_pos, rl.orig_line_len);
+                size_t cols = mpsh_utf8_cols(rl.line->buf + rl.cursor_pos - step, step);
+                move_cursor_back(cols);
+                rl.cursor_pos -= step;
+                rl.cursor_col -= cols;
             }
             return -1;
         }
@@ -305,7 +355,8 @@ int readline_process_char(int c) {
         }
         if (c == CHAR_CTRL_D) {
             if (rl.cursor_pos < rl.line->len) {
-                vstr_cut_out_bytes(rl.line, rl.cursor_pos, 1);
+                size_t step = mpsh_utf8_next_char_len(rl.line->buf, rl.cursor_pos, rl.line->len);
+                vstr_cut_out_bytes(rl.line, rl.cursor_pos, step);
                 redraw_line_region(old_cursor, rl.cursor_pos, rl.cursor_pos);
             }
             return -1;
@@ -313,14 +364,17 @@ int readline_process_char(int c) {
         if (c == CHAR_CTRL_E) {
             if (rl.cursor_pos < rl.line->len) {
                 mp_hal_stdout_tx_strn(rl.line->buf + rl.cursor_pos, rl.line->len - rl.cursor_pos);
+                rl.cursor_col += mpsh_utf8_cols(rl.line->buf + rl.cursor_pos, rl.line->len - rl.cursor_pos);
                 rl.cursor_pos = rl.line->len;
             }
             return -1;
         }
         if (c == CHAR_CTRL_F) {
             if (rl.cursor_pos < rl.line->len) {
-                mp_hal_stdout_tx_strn(rl.line->buf + rl.cursor_pos, 1);
-                rl.cursor_pos++;
+                size_t step = mpsh_utf8_next_char_len(rl.line->buf, rl.cursor_pos, rl.line->len);
+                mp_hal_stdout_tx_strn(rl.line->buf + rl.cursor_pos, step);
+                rl.cursor_col += mpsh_utf8_cols(rl.line->buf + rl.cursor_pos, step);
+                rl.cursor_pos += step;
             }
             return -1;
         }
@@ -383,7 +437,7 @@ int readline_process_char(int c) {
             rl.escape_seq = ESEQ_ESC;
             return -1;
         }
-        if (c == 8 || c == 127) { /* Backspace (4-space tab-stop aware in leading indentation!) */
+        if (c == 8 || c == 127) { /* Backspace (4-space tab-stop aware in leading indentation & UTF-8 aware!) */
             if (rl.cursor_pos > rl.orig_line_len) {
                 size_t col = rl.cursor_pos - rl.orig_line_len;
                 bool in_leading_spaces = true;
@@ -393,9 +447,11 @@ int readline_process_char(int c) {
                         break;
                     }
                 }
-                size_t step = 1;
+                size_t step;
                 if (in_leading_spaces && (rl.is_continuation || col >= 4)) {
                     step = ((col - 1) % 4) + 1;
+                } else {
+                    step = mpsh_utf8_prev_char_len(rl.line->buf, rl.cursor_pos, rl.orig_line_len);
                 }
                 vstr_cut_out_bytes(rl.line, rl.cursor_pos - step, step);
                 redraw_line_region(old_cursor, old_cursor - step, old_cursor - step);
@@ -407,6 +463,18 @@ int readline_process_char(int c) {
             return -1;
         }
         if (32 <= c && c <= 255) {
+            if (c >= 0x80) {
+                size_t expect = 0;
+                if ((c & 0xe0) == 0xc0) expect = 2;
+                else if ((c & 0xf0) == 0xe0) expect = 3;
+                else if ((c & 0xf8) == 0xf0) expect = 4;
+                if (expect > 1) {
+                    rl.utf8_buf[0] = (byte)c;
+                    rl.utf8_len = 1;
+                    rl.utf8_expect = expect;
+                    return -1;
+                }
+            }
             vstr_ins_byte(rl.line, rl.cursor_pos, (byte)c);
             redraw_line_region(old_cursor, old_cursor, old_cursor + 1);
 
@@ -450,8 +518,12 @@ int readline_process_char(int c) {
 backward_word:
             {
                 size_t step = count_word_move(false);
-                move_cursor_back(step);
-                rl.cursor_pos -= step;
+                if (step > 0) {
+                    size_t cols = mpsh_utf8_cols(rl.line->buf + rl.cursor_pos - step, step);
+                    move_cursor_back(cols);
+                    rl.cursor_pos -= step;
+                    rl.cursor_col -= cols;
+                }
             }
             return -1;
         }
@@ -461,6 +533,7 @@ forward_word:
                 size_t step = count_word_move(true);
                 if (step > 0) {
                     mp_hal_stdout_tx_strn(rl.line->buf + rl.cursor_pos, step);
+                    rl.cursor_col += mpsh_utf8_cols(rl.line->buf + rl.cursor_pos, step);
                     rl.cursor_pos += step;
                 }
             }
@@ -551,42 +624,52 @@ hist_down:
         }
         if (c == 'C') {
             if (rl.cursor_pos < rl.line->len) {
-                mp_hal_stdout_tx_strn(rl.line->buf + rl.cursor_pos, 1);
-                rl.cursor_pos++;
+                size_t step = mpsh_utf8_next_char_len(rl.line->buf, rl.cursor_pos, rl.line->len);
+                mp_hal_stdout_tx_strn(rl.line->buf + rl.cursor_pos, step);
+                rl.cursor_col += mpsh_utf8_cols(rl.line->buf + rl.cursor_pos, step);
+                rl.cursor_pos += step;
             }
             return -1;
         }
         if (c == 'D') {
             if (rl.cursor_pos > rl.orig_line_len) {
-                move_cursor_back(1);
-                rl.cursor_pos--;
+                size_t step = mpsh_utf8_prev_char_len(rl.line->buf, rl.cursor_pos, rl.orig_line_len);
+                size_t cols = mpsh_utf8_cols(rl.line->buf + rl.cursor_pos - step, step);
+                move_cursor_back(cols);
+                rl.cursor_pos -= step;
+                rl.cursor_col -= cols;
             }
             return -1;
         }
         if (c == 'H') {
-            move_cursor_back(rl.cursor_pos - rl.orig_line_len);
+            move_cursor_back(rl.cursor_col);
             rl.cursor_pos = rl.orig_line_len;
+            rl.cursor_col = 0;
             return -1;
         }
         if (c == 'F') {
             if (rl.cursor_pos < rl.line->len) {
                 mp_hal_stdout_tx_strn(rl.line->buf + rl.cursor_pos, rl.line->len - rl.cursor_pos);
+                rl.cursor_col += mpsh_utf8_cols(rl.line->buf + rl.cursor_pos, rl.line->len - rl.cursor_pos);
                 rl.cursor_pos = rl.line->len;
             }
             return -1;
         }
         if (c == '~' && plen == 1) {
             if (pbuf[0] == '1' || pbuf[0] == '7') {
-                move_cursor_back(rl.cursor_pos - rl.orig_line_len);
+                move_cursor_back(rl.cursor_col);
                 rl.cursor_pos = rl.orig_line_len;
+                rl.cursor_col = 0;
             } else if (pbuf[0] == '4' || pbuf[0] == '8') {
                 if (rl.cursor_pos < rl.line->len) {
                     mp_hal_stdout_tx_strn(rl.line->buf + rl.cursor_pos, rl.line->len - rl.cursor_pos);
+                    rl.cursor_col += mpsh_utf8_cols(rl.line->buf + rl.cursor_pos, rl.line->len - rl.cursor_pos);
                     rl.cursor_pos = rl.line->len;
                 }
             } else if (pbuf[0] == '3') { /* Delete key */
                 if (rl.cursor_pos < rl.line->len) {
-                    vstr_cut_out_bytes(rl.line, rl.cursor_pos, 1);
+                    size_t step = mpsh_utf8_next_char_len(rl.line->buf, rl.cursor_pos, rl.line->len);
+                    vstr_cut_out_bytes(rl.line, rl.cursor_pos, step);
                     redraw_line_region(old_cursor, rl.cursor_pos, rl.cursor_pos);
                 }
             }
@@ -597,11 +680,13 @@ hist_down:
     if (rl.escape_seq == ESEQ_ESC_O) {
         rl.escape_seq = ESEQ_NONE;
         if (c == 'H') {
-            move_cursor_back(rl.cursor_pos - rl.orig_line_len);
+            move_cursor_back(rl.cursor_col);
             rl.cursor_pos = rl.orig_line_len;
+            rl.cursor_col = 0;
         } else if (c == 'F') {
             if (rl.cursor_pos < rl.line->len) {
                 mp_hal_stdout_tx_strn(rl.line->buf + rl.cursor_pos, rl.line->len - rl.cursor_pos);
+                rl.cursor_col += mpsh_utf8_cols(rl.line->buf + rl.cursor_pos, rl.line->len - rl.cursor_pos);
                 rl.cursor_pos = rl.line->len;
             }
         }
@@ -615,6 +700,9 @@ hist_down:
 void readline_note_newline(const char *prompt) {
     rl.orig_line_len = rl.line->len;
     rl.cursor_pos = rl.orig_line_len;
+    rl.cursor_col = 0;
+    rl.utf8_len = 0;
+    rl.utf8_expect = 0;
     rl.prompt = prompt;
     mp_hal_stdout_tx_str(prompt);
 }
@@ -626,6 +714,9 @@ void readline_init(vstr_t *line, const char *prompt) {
     rl.escape_param_len = 0;
     rl.hist_cur = -1;
     rl.cursor_pos = rl.orig_line_len;
+    rl.cursor_col = 0;
+    rl.utf8_len = 0;
+    rl.utf8_expect = 0;
     rl.prompt = prompt;
     rl.is_continuation = false;
     rl.block_so_far = NULL;
@@ -646,8 +737,30 @@ int mpsh_readline_ex(vstr_t *line, const char *prompt, size_t initial_indent,
         }
         mp_hal_stdout_tx_strn(line->buf + rl.orig_line_len, initial_indent);
         rl.cursor_pos = line->len;
+        rl.cursor_col = initial_indent;
     }
     for (;;) {
+#ifndef _WIN32
+        #if MICROPY_PY_OS_DUPTERM
+        bool use_poll = (MP_STATE_VM(dupterm_objs[0]) == MP_OBJ_NULL);
+        #else
+        bool use_poll = true;
+        #endif
+        if (use_poll) {
+            for (;;) {
+                mpsh_jobs_reap_async();
+                struct pollfd pfd = { .fd = STDIN_FILENO, .events = POLLIN };
+                int timeout_ms = mpsh_jobs_has_active() ? 100 : -1;
+                int pr = poll(&pfd, 1, timeout_ms);
+                if (pr > 0) {
+                    break;
+                }
+                if (pr < 0 && errno != EINTR) {
+                    break;
+                }
+            }
+        }
+#endif
         int c = mp_hal_stdin_rx_chr();
         int r = readline_process_char(c);
         if (r >= 0) {

@@ -77,7 +77,7 @@ except ValueError:
 
 eq("PushDir.__exit__ restored $PWD on exception", $PWD, orig)
 ok("shell command inside context manager ran before exception",
-   p(f"{work}/inner/visited.marker").is_file() if False else (p"{}".format if False else pf"{work}/inner/visited.marker".is_file()))
+   pf"{work}/inner/visited.marker".is_file())
 
 # 5. Python generator driving shell file creation with early break
 def gen_chunks(limit):
@@ -94,7 +94,7 @@ for fn in gen_chunks(20):
         break
 
 eq("generator-driven shell loop created exact files",
-   g`@(work)/*.dat` if False else sorted([x.split("/")[-1] for x in gf`{work}/*.dat`]),
+   sorted([x.split("/")[-1] for x in gf`{work}/*.dat`]),
    ["chunk_01.dat", "chunk_02.dat", "chunk_03.dat", "chunk_05.dat"])
 
 # 6. @.imp inline module importer & ? introspection
@@ -102,7 +102,7 @@ dumped = @.imp.json.dumps({"imp": [1, 2]})
 eq("@.imp.json.dumps inline import", dumped, '{"imp": [1, 2]}')
 
 $INTROSPECT_ME = "hello_help"
-help_out = $(./mpsh --no-rc -DINTROSPECT_ME=hello_help -c r'$INTROSPECT_ME?')
+help_out = $(@($MPSH_BIN) --no-rc -DINTROSPECT_ME=hello_help -c r'$INTROSPECT_ME?')
 contains("? introspection prints variable metadata", help_out, "Name:        $INTROSPECT_ME")
 
 finish()

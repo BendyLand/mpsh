@@ -67,6 +67,6 @@
 #define MICROPY_PY_MACHINE             (0)
 #define MICROPY_VFS_ROM                (0)
 
-#define MICROPY_BANNER_NAME_AND_VERSION "mpsh 0.1.0 (MicroPython " MICROPY_GIT_TAG ")"
+#define MICROPY_BANNER_NAME_AND_VERSION "mpsh 0.2.0 (MicroPython " MICROPY_GIT_TAG ")"
 
 #endif // MPSH_MPCONFIGVARIANT_H
